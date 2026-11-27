@@ -108,6 +108,12 @@ test('замовлення: ціну рахує сервер, а не брауз
   assert.equal(empty.status, 400);
 });
 
+test('публічні форми не приймають великих запитів', async () => {
+  const huge = JSON.stringify({ name: 'Тест', contact: 'test@example.com', message: 'x'.repeat(300_000) });
+  const response = await fetch(`${BASE}/api/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: huge });
+  assert.equal(response.status, 413);
+});
+
 test('повідомлення з форми контактів', async () => {
   const ok = await fetch(`${BASE}/api/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Ігор', contact: '@igor_test', message: 'Добрий день' }) });
   assert.equal(ok.status, 200);

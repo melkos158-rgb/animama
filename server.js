@@ -155,7 +155,9 @@ app.get(['/admin', '/admin/'], (req, res) => {
   res.sendFile(path.join(PUBLIC_DIR, 'admin', 'index.html'));
 });
 
-const json = express.json({ limit: '25mb' });
+// Публічні форми приймають лише невеликі запити. Великий обсяг дозволено тільки для збереження даних з адмінки, після перевірки входу.
+const json = express.json({ limit: '100kb' });
+const bigJson = express.json({ limit: '25mb' });
 
 // ---------- Публічне API ----------
 
@@ -361,7 +363,7 @@ function isValidDb(db) {
   );
 }
 
-app.put('/api/admin/db', requireAdmin, json, async (req, res) => {
+app.put('/api/admin/db', requireAdmin, bigJson, async (req, res) => {
   const { db, rev } = req.body || {};
   if (Number(rev) !== state.rev) return res.status(409).json({ error: 'stale', rev: state.rev });
   if (!isValidDb(db)) return res.status(400).json({ error: 'invalid_db' });
