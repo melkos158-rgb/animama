@@ -296,3 +296,25 @@ dialog::backdrop { background: var(--scrim); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Дизайн: форма ліворуч, живий перегляд праворуч */
+.design { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-6); }
+.design__form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); align-content: start; }
+.design__presets { display: grid; gap: var(--space-2); }
+.design__preset-list { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.design__preview { display: grid; gap: var(--space-3); align-content: start; }
+.design__bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.design__page { min-height: 44px; padding: 0 var(--space-3); border: 1px solid var(--line-strong); border-radius: var(--radius-s); background: var(--surface); }
+.design__frame { height: 70vh; border: 1px solid var(--line); border-radius: var(--radius-m); background: var(--surface); overflow: hidden; }
+.design__frame iframe { display: block; width: 100%; height: 100%; border: 0; transform-origin: 0 0; }
+.design__frame--mobile { width: 390px; max-width: 100%; margin-inline: auto; }
+.color-field { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: var(--space-2); }
+.color-field input[type="color"] { width: 52px; height: 44px; padding: 2px; border: 1px solid var(--line-strong); border-radius: var(--radius-s); background: var(--surface); cursor: pointer; }
+.field input[type="range"] { width: 100%; min-height: 44px; accent-color: var(--accent); }
+.field output { color: var(--accent); font-weight: 600; }
+@media (min-width: 1280px) {
+  .page:has(.design) { max-width: none; }
+  .design { grid-template-columns: minmax(380px, 520px) minmax(0, 1fr); align-items: start; }
+  .design__preview { position: sticky; top: var(--space-6); }
+  .design__frame { height: calc(100dvh - 160px); }
+}
