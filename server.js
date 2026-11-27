@@ -68,12 +68,28 @@ function loadState() {
 
 // ---------- Адміністратор: пароль і сесія ----------
 
-let adminPassword = process.env.ADMIN_PASSWORD || '';
-if (!adminPassword) {
-  adminPassword = crypto.randomBytes(9).toString('base64url');
-  console.log('[luna] Змінну ADMIN_PASSWORD не задано. Тимчасовий пароль адмінки на цей запуск:', adminPassword);
+// Пароль і секрет сесії: зі змінних середовища, а якщо їх немає, створюються один раз і зберігаються в DATA_DIR,
+// щоб не мінятися після кожного перезапуску. Пароль друкується в журналі сервера.
+function persistentSecret(envName, fileName, make) {
+  if (process.env[envName]) return { value: process.env[envName], fromEnv: true };
+  const file = path.join(DATA_DIR, fileName);
+  try {
+    const saved = fs.readFileSync(file, 'utf8').trim();
+    if (saved) return { value: saved, fromEnv: false };
+  } catch {
+    /* файлу ще немає */
+  }
+  const value = make();
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(file, value, { mode: 0o600 });
+  return { value, fromEnv: false };
 }
-const sessionSecret = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const passwordInfo = persistentSecret('ADMIN_PASSWORD', 'admin-password.txt', () => crypto.randomBytes(9).toString('base64url'));
+const adminPassword = passwordInfo.value;
+if (!passwordInfo.fromEnv) {
+  console.log(`[luna] Пароль адмінки: ${adminPassword}  (щоб задати свій, додайте змінну ADMIN_PASSWORD)`);
+}
+const sessionSecret = persistentSecret('SESSION_SECRET', 'session-secret.txt', () => crypto.randomBytes(32).toString('hex')).value;
 const SESSION_DAYS = 7;
 
 const sign = (value) => crypto.createHmac('sha256', sessionSecret).update(value).digest('base64url');
