@@ -565,11 +565,13 @@ function renderProduct(ctx, product) {
     : '';
   const buy = product.inStock
     ? `<div class="buy__row">
-        <div class="qty" data-qty>
-          <button type="button" class="icon-btn" data-qty-step="-1" aria-label="${esc(ctx.t('product.qtyMinus'))}" data-tip="${esc(ctx.t('product.qtyMinus'))}">${icon('minus', { size: 18 })}</button>
-          <label class="sr-only" for="qty-input">${esc(ctx.t('product.qty'))}</label>
-          <input id="qty-input" type="number" inputmode="numeric" min="1" max="99" value="1" data-qty-input>
-          <button type="button" class="icon-btn" data-qty-step="1" aria-label="${esc(ctx.t('product.qtyPlus'))}" data-tip="${esc(ctx.t('product.qtyPlus'))}">${icon('plus', { size: 18 })}</button>
+        <div class="buy__qty">
+          <label for="qty-input">${esc(ctx.t('product.qty'))}</label>
+          <div class="qty" data-qty>
+            <button type="button" class="icon-btn" data-qty-step="-1" aria-label="${esc(ctx.t('product.qtyMinus'))}" data-tip="${esc(ctx.t('product.qtyMinus'))}">${icon('minus', { size: 18 })}</button>
+            <input id="qty-input" type="number" inputmode="numeric" min="1" max="99" value="1" data-qty-input>
+            <button type="button" class="icon-btn" data-qty-step="1" aria-label="${esc(ctx.t('product.qtyPlus'))}" data-tip="${esc(ctx.t('product.qtyPlus'))}">${icon('plus', { size: 18 })}</button>
+          </div>
         </div>
         <button type="button" class="btn btn--primary" data-add="${esc(product.id)}" data-add-qty>${icon('bag', { size: 20 })}<span>${esc(ctx.t('product.add'))}</span></button>
       </div>`
@@ -1076,7 +1078,9 @@ export function renderSearchResults(ctx, query) {
   const q = String(query || '').trim();
   if (q.length < 2) return '';
   const result = queryCatalog(ctx.db, { q }, ctx);
-  if (!result.total) return `<p class="search__empty">${esc(ctx.t('ui.searchEmpty'))}</p>`;
+  if (!result.total) {
+    return `<div class="search__empty"><p>${esc(ctx.t('ui.searchEmpty'))}</p><a class="link-arrow" href="${esc(ctx.urls.catalog())}"><span>${esc(ctx.t('ui.openCatalog'))}</span>${icon('arrow-right', { size: 18 })}</a></div>`;
+  }
   const cur = ctx.currency;
   return `<ul class="search__list">${result.items
     .slice(0, 6)

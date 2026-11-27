@@ -4,7 +4,7 @@ import { esc, uid, clone, formatDate } from '../util.js';
 import { icon } from '../icons.js';
 import { logo } from '../brand.js';
 import { pick, formatMoney, CURRENCIES, LANG_NAMES } from '../i18n.js';
-import { store, IS_DEMO, DEMO_PASSWORD, $, $$, toast, confirmDialog, initTooltips, busy, mountForm, mountList, getPath, setPath } from './core.js';
+import { store, IS_DEMO, DEMO_PASSWORD, $, $$, toast, errorToast, confirmDialog, initTooltips, busy, mountForm, mountList, getPath, setPath } from './core.js';
 
 const app = $('#app');
 let state = null;
@@ -36,7 +36,7 @@ async function saveDb(message = 'Зміни збережено') {
       toast('Сесія завершилась. Увійдіть ще раз.', { type: 'error' });
       showLogin();
     } else {
-      toast('Не вдалося зберегти зміни. Перевірте з’єднання і спробуйте ще раз.', { type: 'error' });
+      errorToast('Не вдалося зберегти зміни. Перевірте з’єднання і спробуйте ще раз.', error);
     }
     error.handled = true;
     throw error;
@@ -483,10 +483,10 @@ function viewOrder(id) {
       label.textContent = ORDER_STATUS[order.status];
       refreshNav('/orders');
       toast(`Статус змінено на «${ORDER_STATUS[order.status]}»`);
-    } catch {
+    } catch (failure) {
       order.status = previous;
       event.target.value = previous;
-      toast('Не вдалося змінити статус. Спробуйте ще раз.', { type: 'error' });
+      errorToast('Не вдалося змінити статус. Спробуйте ще раз.', failure);
     }
   });
   $('[data-delete]', main).addEventListener('click', async () => {
@@ -497,8 +497,8 @@ function viewOrder(id) {
       state.orders = state.orders.filter((item) => item.id !== order.id);
       toast('Замовлення видалено');
       go('#/orders');
-    } catch {
-      toast('Не вдалося видалити замовлення. Спробуйте ще раз.', { type: 'error' });
+    } catch (failure) {
+      errorToast('Не вдалося видалити замовлення. Спробуйте ще раз.', failure);
     }
   });
 }
@@ -508,7 +508,7 @@ function viewOrder(id) {
 function viewMessages() {
   let onlyUnread = false;
   const main = setMain(`${head('Повідомлення', 'Звернення з форми на сторінці «Контакти».')}
-    <div class="tabs" role="tablist" aria-label="Які повідомлення показати"><button type="button" role="tab" aria-selected="true" data-tab="all">Усі</button><button type="button" role="tab" aria-selected="false" data-tab="unread">Непрочитані</button></div>
+    <div class="tabs" role="group" aria-label="Які повідомлення показати"><button type="button" aria-pressed="true" data-tab="all">Усі</button><button type="button" aria-pressed="false" data-tab="unread">Непрочитані</button></div>
     <div data-list></div>`);
   const list = mountList($('[data-list]', main), {
     key: 'messages',
@@ -545,8 +545,8 @@ function viewMessages() {
         }
         refresh();
         refreshNav('/messages');
-      } catch {
-        toast('Не вдалося виконати дію. Спробуйте ще раз.', { type: 'error' });
+      } catch (failure) {
+        errorToast('Не вдалося виконати дію. Спробуйте ще раз.', failure);
       }
     },
   });
@@ -554,7 +554,7 @@ function viewMessages() {
   for (const tab of $$('[data-tab]', main)) {
     tab.addEventListener('click', () => {
       onlyUnread = tab.dataset.tab === 'unread';
-      for (const other of $$('[data-tab]', main)) other.setAttribute('aria-selected', String(other === tab));
+      for (const other of $$('[data-tab]', main)) other.setAttribute('aria-pressed', String(other === tab));
       list.refresh();
     });
   }
@@ -908,12 +908,18 @@ function bindGlobal() {
 }
 
 async function start() {
-  app.className = 'boot';
-  app.innerHTML = '<p>Завантаження…</p>';
+  app.className = '';
+  app.innerHTML = '<p class="sr-only" role="status">Завантаження…</p>';
+  // Якщо дані вантажаться довше за мить, показуємо обриси сторінки, а не порожній екран.
+  const skeleton = setTimeout(() => {
+    app.insertAdjacentHTML('beforeend', '<div class="page" aria-hidden="true"><div class="skeleton skeleton--line"></div><div class="skeleton"></div></div>');
+  }, 150);
   try {
     const loaded = await store.load();
     state = { ...loaded, db: { ...loaded.db, articles: loaded.db.articles || [] } };
+    clearTimeout(skeleton);
   } catch (error) {
+    clearTimeout(skeleton);
     if (error.status === 401) return showLogin();
     app.innerHTML = `<div class="auth"><div class="auth__card"><h1 class="auth__title">Не вдалося завантажити дані</h1><p>Перевірте з’єднання і спробуйте ще раз.</p><button type="button" class="btn btn--primary" data-retry>Спробувати ще раз</button></div></div>`;
     $('[data-retry]').addEventListener('click', start);

@@ -184,6 +184,24 @@ export function toast(text, { type = 'ok', action = '', onAction = null, timeout
   setTimeout(() => node.remove(), timeout);
 }
 
+/** Повідомлення про збій із кнопкою, яка копіює службові деталі для підтримки (без технічного тексту на екрані). */
+export function errorToast(text, error) {
+  const details = JSON.stringify({ code: error?.status || 'network', error: error?.body?.error || '', route: location.hash || '#/', time: new Date().toISOString() });
+  toast(text, {
+    type: 'error',
+    timeout: 12000,
+    action: 'Скопіювати деталі',
+    onAction: async () => {
+      try {
+        await navigator.clipboard.writeText(details);
+        toast('Деталі помилки скопійовано');
+      } catch {
+        toast(details, { type: 'error', timeout: 20000 });
+      }
+    },
+  });
+}
+
 /** Діалог підтвердження: називає об'єкт, фокус на «Скасувати», Escape нічого не виконує. */
 export function confirmDialog({ title, body = '', confirm, cancel = 'Скасувати', destructive = true }) {
   return new Promise((resolve) => {
@@ -510,8 +528,8 @@ export function mountForm(host, config) {
       ? `<div class="banner" role="status"><span>Відновлено чернетку від ${esc(new Date(restored).toLocaleString('uk-UA', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }))}.</span><button type="button" class="btn btn--outline" data-discard>Відкинути чернетку</button></div>`
       : '';
     const langbar = hasI18n
-      ? `<div class="langbar"><div class="langs" role="tablist" aria-label="Мова полів">${LANGS.map(
-          (code) => `<button type="button" role="tab" aria-selected="${code === lang}" data-lang="${code}">${esc(LANG_NAMES[code])}${code !== 'uk' && missingIn(code) ? '<span class="langs__dot" aria-hidden="true"></span><span class="sr-only"> (є поля без перекладу)</span>' : ''}</button>`
+      ? `<div class="langbar"><div class="langs" role="group" aria-label="Мова полів">${LANGS.map(
+          (code) => `<button type="button" aria-pressed="${code === lang}" data-lang="${code}">${esc(LANG_NAMES[code])}${code !== 'uk' && missingIn(code) ? '<span class="langs__dot" aria-hidden="true"></span><span class="sr-only"> (є поля без перекладу)</span>' : ''}</button>`
         ).join('')}</div></div><p class="langbar__hint">Поля з позначкою мови мають окремий текст для кожної мови. Якщо переклад порожній, на сайті покажеться український текст.</p>`
       : '';
     const danger = config.danger
@@ -607,7 +625,7 @@ export function mountForm(host, config) {
       clearTimeout(saveTimer);
       drafts.clear();
     } catch (error) {
-      if (!error?.handled) toast('Не вдалося зберегти зміни. Перевірте з’єднання і спробуйте ще раз.', { type: 'error' });
+      if (!error?.handled) errorToast('Не вдалося зберегти зміни. Перевірте з’єднання і спробуйте ще раз.', error);
     } finally {
       done();
       submitting = false;
@@ -691,10 +709,25 @@ export function mountForm(host, config) {
       const added = $$(`[data-list="${CSS.escape(base)}"] > .list-item`, host).pop();
       $('[data-path]', added)?.focus();
     } else if (target.dataset.listRemove) {
-      const items = getPath(draft, target.dataset.listRemove) || [];
-      items.splice(Number(target.dataset.index), 1);
+      const base = target.dataset.listRemove;
+      const index = Number(target.dataset.index);
+      const items = getPath(draft, base) || [];
+      const [removed] = items.splice(index, 1);
       markDirty();
       render();
+      // Прибраний блок можна повернути одним натиском, поки видно повідомлення.
+      toast('Елемент прибрано', {
+        action: 'Повернути',
+        timeout: 8000,
+        onAction: () => {
+          if (!host.isConnected) return;
+          const list = getPath(draft, base) || [];
+          list.splice(Math.min(index, list.length), 0, removed);
+          setPath(draft, base, list);
+          markDirty();
+          render();
+        },
+      });
     } else if (target.dataset.listMove) {
       const items = getPath(draft, target.dataset.listMove) || [];
       const from = Number(target.dataset.index);
