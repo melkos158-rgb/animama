@@ -86,12 +86,25 @@ export function loadSeed() {
   return fetchJson(`${BASE}data/db.json`, { cache: 'no-cache' });
 }
 
-/** Стан демо: { db, orders, messages }. Якщо в адмінці ще нічого не міняли, береться seed. */
+/**
+ * Стан демо: { db, orders, messages, edited }.
+ * Поки товари й тексти в адмінці не міняли (edited не виставлено), вони беруться зі свіжої збірки сайту,
+ * тож тестове замовлення не «заморожує» стару версію каталогу в браузері.
+ */
 export async function loadDemoState() {
   if (demoActive()) {
     try {
       const state = await idbGet('state');
-      if (state?.db) return state;
+      if (state?.db) {
+        if (!state.edited) {
+          try {
+            state.db = await loadSeed();
+          } catch {
+            /* без мережі лишається збережена копія */
+          }
+        }
+        return state;
+      }
     } catch {
       /* IndexedDB недоступна: показуємо початкові дані */
     }

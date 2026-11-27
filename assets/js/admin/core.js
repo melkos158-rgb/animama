@@ -117,7 +117,7 @@ const demoStore = {
   },
   async saveDb(db) {
     const state = await loadDemoState();
-    await saveDemoState({ ...state, db });
+    await saveDemoState({ ...state, db, edited: true });
     return { rev: 1 };
   },
   async saveAssistant() {
