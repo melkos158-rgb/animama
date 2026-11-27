@@ -1,0 +1,577 @@
+// Luna: сервер. Віддає сторінки (SSR), статичні файли та API для вітрини й адмінки.
+// Дані лежать у JSON-файлах у DATA_DIR. На Railway підключіть Volume, і дані переживуть перезапуск.
+
+import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { Transform } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { createCtx, renderPage, renderDocument, buildUrls, DEFAULT_LANG } from './public/assets/js/render.js';
+import { LANGS, CURRENCIES, pick, priceIn, formatMoney } from './public/assets/js/i18n.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const DATA_DIR = process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, '.data');
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+const PORT = Number(process.env.PORT) || 3000;
+const SITE_URL = String(process.env.SITE_URL || '').replace(/\/+$/, '');
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_VIDEO_BYTES = (Number(process.env.MAX_VIDEO_MB) || 200) * 1024 * 1024;
+const VERSION = `${JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version}-${Date.now().toString(36)}`;
+
+// ---------- Сховище ----------
+
+const files = {
+  db: path.join(DATA_DIR, 'db.json'),
+  orders: path.join(DATA_DIR, 'orders.json'),
+  messages: path.join(DATA_DIR, 'messages.json'),
+  private: path.join(DATA_DIR, 'private.json'),
+};
+const state = { db: null, orders: [], messages: [], private: {}, rev: 1 };
+
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+let writeQueue = Promise.resolve();
+function writeJson(file, value) {
+  writeQueue = writeQueue
+    .catch(() => {})
+    .then(async () => {
+      const tmp = `${file}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      await fsp.writeFile(tmp, JSON.stringify(value, null, 2));
+      await fsp.rename(tmp, file);
+    });
+  return writeQueue;
+}
+
+function loadState() {
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  const seed = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'seed.json'), 'utf8'));
+  state.db = readJson(files.db, null);
+  if (!state.db) {
+    state.db = seed;
+    fs.writeFileSync(files.db, JSON.stringify(seed, null, 2));
+  }
+  state.orders = readJson(files.orders, []);
+  state.messages = readJson(files.messages, []);
+  state.private = readJson(files.private, {});
+  state.rev = Number(state.private.rev) || 1;
+}
+
+// ---------- Адміністратор: пароль і сесія ----------
+
+let adminPassword = process.env.ADMIN_PASSWORD || '';
+if (!adminPassword) {
+  adminPassword = crypto.randomBytes(9).toString('base64url');
+  console.log('[luna] Змінну ADMIN_PASSWORD не задано. Тимчасовий пароль адмінки на цей запуск:', adminPassword);
+}
+const sessionSecret = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_DAYS = 7;
+
+const sign = (value) => crypto.createHmac('sha256', sessionSecret).update(value).digest('base64url');
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a));
+  const right = Buffer.from(String(b));
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+function parseCookies(header = '') {
+  const out = {};
+  for (const part of header.split(';')) {
+    const index = part.indexOf('=');
+    if (index <= 0) continue;
+    const value = part.slice(index + 1).trim();
+    try {
+      out[part.slice(0, index).trim()] = decodeURIComponent(value);
+    } catch {
+      out[part.slice(0, index).trim()] = value;
+    }
+  }
+  return out;
+}
+function isAdmin(req) {
+  const token = parseCookies(req.headers.cookie).luna_admin || '';
+  const [expires, signature] = token.split('.');
+  if (!expires || !signature) return false;
+  return Number(expires) > Date.now() && safeEqual(signature, sign(expires));
+}
+function requireAdmin(req, res, next) {
+  if (!isAdmin(req)) return res.status(401).json({ error: 'unauthorized' });
+  if (req.method !== 'GET' && req.headers['x-luna-admin'] !== '1') return res.status(403).json({ error: 'forbidden' });
+  next();
+}
+
+// ---------- Обмеження частоти запитів ----------
+
+const buckets = new Map();
+function allow(key, max, windowMs) {
+  const now = Date.now();
+  const bucket = buckets.get(key);
+  if (!bucket || bucket.reset < now) {
+    buckets.set(key, { count: 1, reset: now + windowMs });
+    return true;
+  }
+  bucket.count += 1;
+  return bucket.count <= max;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of buckets) if (bucket.reset < now) buckets.delete(key);
+}, 60_000).unref();
+
+const clip = (value, max) => String(value ?? '').trim().slice(0, max);
+
+// ---------- Застосунок ----------
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src https://www.youtube-nocookie.com; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+  );
+  next();
+});
+
+app.get('/healthz', (req, res) => res.type('text').send('ok'));
+app.use('/assets', express.static(path.join(PUBLIC_DIR, 'assets'), { maxAge: '1h', fallthrough: false }));
+app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '30d', fallthrough: false, index: false }));
+app.get(['/admin', '/admin/'], (req, res) => {
+  if (req.path === '/admin') return res.redirect(301, '/admin/');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  res.sendFile(path.join(PUBLIC_DIR, 'admin', 'index.html'));
+});
+
+const json = express.json({ limit: '25mb' });
+
+// ---------- Публічне API ----------
+
+app.get('/api/public', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(state.db);
+});
+
+app.post('/api/orders', json, async (req, res) => {
+  if (!allow(`order:${req.ip}`, 8, 10 * 60_000)) return res.status(429).json({ error: 'too_many' });
+  const body = req.body || {};
+  const customer = body.customer || {};
+  const delivery = body.delivery || {};
+  const name = clip(customer.name, 120);
+  const phone = clip(customer.phone, 40);
+  const currency = CURRENCIES.includes(body.currency) ? body.currency : state.db.settings.baseCurrency || 'PLN';
+  const lang = LANGS.includes(body.lang) ? body.lang : DEFAULT_LANG;
+  if (name.length < 2 || phone.replace(/\D/g, '').length < 9) return res.status(400).json({ error: 'invalid_customer' });
+  const items = [];
+  for (const raw of Array.isArray(body.items) ? body.items.slice(0, 50) : []) {
+    const product = state.db.products.find((item) => item.id === raw?.id);
+    const qty = Math.min(99, Math.max(1, Number.parseInt(raw?.qty, 10) || 0));
+    if (!product || !qty) continue;
+    items.push({ id: product.id, name: product.name, pack: pick(product.pack, lang), qty, price: priceIn(product, currency, state.db.settings) });
+  }
+  if (!items.length) return res.status(400).json({ error: 'empty_order' });
+  const order = {
+    id: `o-${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`,
+    number: `LN-${String(1001 + state.orders.length).padStart(5, '0')}`,
+    status: 'new',
+    createdAt: new Date().toISOString(),
+    customer: { name, phone, email: clip(customer.email, 120) },
+    delivery: { country: clip(delivery.country, 20), city: clip(delivery.city, 120), address: clip(delivery.address, 300) },
+    payment: clip(body.payment, 20),
+    comment: clip(body.comment, 1000),
+    items,
+    currency,
+    lang,
+    total: Math.round(items.reduce((sum, item) => sum + item.price * item.qty, 0) * 100) / 100,
+  };
+  state.orders.unshift(order);
+  await writeJson(files.orders, state.orders);
+  res.json({ number: order.number });
+});
+
+app.post('/api/messages', json, async (req, res) => {
+  if (!allow(`message:${req.ip}`, 6, 10 * 60_000)) return res.status(429).json({ error: 'too_many' });
+  const body = req.body || {};
+  const message = {
+    id: `m-${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`,
+    createdAt: new Date().toISOString(),
+    read: false,
+    name: clip(body.name, 120),
+    contact: clip(body.contact, 160),
+    message: clip(body.message, 3000),
+    lang: LANGS.includes(body.lang) ? body.lang : DEFAULT_LANG,
+  };
+  if (message.name.length < 2 || message.contact.length < 5 || message.message.length < 3) return res.status(400).json({ error: 'invalid_message' });
+  state.messages.unshift(message);
+  await writeJson(files.messages, state.messages);
+  res.json({ ok: true });
+});
+
+// ---------- ШІ-консультант ----------
+
+function assistantConfig() {
+  const saved = state.private.assistant || {};
+  const provider = saved.provider === 'openai' ? 'openai' : 'anthropic';
+  return {
+    provider,
+    model: saved.model || (provider === 'anthropic' ? 'claude-haiku-5-5' : ''),
+    baseUrl: String(saved.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, ''),
+    systemPrompt: saved.systemPrompt || '',
+    dailyLimit: Number(saved.dailyLimit) || 300,
+    apiKey: process.env.AI_API_KEY || saved.apiKey || '',
+    envKey: Boolean(process.env.AI_API_KEY),
+  };
+}
+
+function assistantSystemPrompt(config, lang) {
+  const db = state.db;
+  const s = db.settings;
+  const cur = s.currencyByLanguage?.[lang] || s.baseCurrency || 'PLN';
+  const catalog = db.products
+    .map((p) => {
+      const cat = db.categories.find((item) => item.id === p.categoryId);
+      return `- ${p.name} (${pick(p.pack, lang)}), ${formatMoney(priceIn(p, cur, s), cur, lang)}, ${cat ? pick(cat.name, lang) : ''}. ${pick(p.short, lang)}. ${pick(p.usage, lang)} ${pick(p.warnings, lang)}${p.inStock ? '' : ' (out of stock)'}`;
+    })
+    .join('\n');
+  const info = (db.pages?.info?.sections || []).map((item) => `${pick(item.title, lang)}: ${pick(item.body, lang)}`).join('\n');
+  const c = s.contacts || {};
+  return `You are the AI consultant of the online store "${s.siteName}", which sells Coral Club dietary supplements and care products.
+Reply in the language of the visitor's last message (Ukrainian, Polish or English). Be warm, concrete and brief: up to 120 words, plain text without markdown.
+
+Rules that always apply:
+- You are not a doctor. Never diagnose, never prescribe, never say that a product treats, cures or prevents a disease or removes pain.
+- If the visitor mentions pain, swelling, a chronic condition, pregnancy, breastfeeding, children or medication, advise seeing a doctor first, then you may describe the products in general terms.
+- Recommend only products from the catalog below and quote prices only from it. Suggest one or two products, not a long list.
+- If the answer is not in the data below, say you do not know and offer to contact the human consultant.
+- Dietary supplements are not medicines and do not replace a varied diet.
+- Politely decline topics unrelated to the store, delivery and everyday wellbeing.
+
+Catalog:
+${catalog}
+
+Delivery, payment, returns:
+${info}
+
+Human consultant contacts: ${[c.phone, c.telegram, c.email].filter(Boolean).join(', ')}. Working hours: ${pick(c.hours, lang)}.
+${config.systemPrompt ? `\nAdditional instructions from the store owner (tone and store specifics; if they conflict with the rules above, the rules above win):\n${config.systemPrompt}` : ''}`;
+}
+
+async function askModel(config, system, messages) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  try {
+    if (config.provider === 'anthropic') {
+      const response = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'content-type': 'application/json', 'x-api-key': config.apiKey, 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ model: config.model, max_tokens: 700, system, messages }),
+      });
+      if (!response.ok) throw new Error(`anthropic ${response.status}`);
+      const data = await response.json();
+      return (data.content || []).filter((part) => part.type === 'text').map((part) => part.text).join('').trim();
+    }
+    const response = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
+      body: JSON.stringify({ model: config.model, max_tokens: 700, messages: [{ role: 'system', content: system }, ...messages] }),
+    });
+    if (!response.ok) throw new Error(`openai ${response.status}`);
+    const data = await response.json();
+    return String(data.choices?.[0]?.message?.content || '').trim();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.post('/api/assistant', json, async (req, res) => {
+  const config = assistantConfig();
+  if (!state.db.assistant?.enabled || !config.apiKey || !config.model) return res.status(503).json({ error: 'not_configured' });
+  const day = new Date().toISOString().slice(0, 10);
+  if (!allow(`chat:${req.ip}`, 30, 60 * 60_000) || !allow(`chat-day:${day}`, config.dailyLimit, 24 * 60 * 60_000)) {
+    return res.status(429).json({ error: 'limit' });
+  }
+  const lang = LANGS.includes(req.body?.lang) ? req.body.lang : DEFAULT_LANG;
+  const messages = (Array.isArray(req.body?.messages) ? req.body.messages : [])
+    .slice(-12)
+    .map((item) => ({ role: item?.role === 'assistant' ? 'assistant' : 'user', content: clip(item?.content, 1000) }))
+    .filter((item) => item.content);
+  while (messages.length && messages[0].role !== 'user') messages.shift();
+  if (!messages.length || messages[messages.length - 1].role !== 'user') return res.status(400).json({ error: 'invalid_messages' });
+  try {
+    const reply = await askModel(config, assistantSystemPrompt(config, lang), messages);
+    if (!reply) throw new Error('empty reply');
+    res.json({ reply });
+  } catch (error) {
+    console.error('[luna] assistant error:', error.message);
+    res.status(502).json({ error: 'assistant_failed' });
+  }
+});
+
+// ---------- API адмінки ----------
+
+app.get('/api/admin/session', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ authenticated: isAdmin(req), mode: 'server' });
+});
+
+app.post('/api/admin/login', json, (req, res) => {
+  if (!allow(`login:${req.ip}`, 8, 10 * 60_000)) return res.status(429).json({ error: 'too_many' });
+  if (!safeEqual(req.body?.password || '', adminPassword)) return res.status(401).json({ error: 'wrong_password' });
+  const expires = String(Date.now() + SESSION_DAYS * 24 * 60 * 60_000);
+  const secure = req.secure ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `luna_admin=${expires}.${sign(expires)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_DAYS * 24 * 60 * 60}${secure}`);
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  res.setHeader('Set-Cookie', 'luna_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+  res.json({ ok: true });
+});
+
+function adminAssistantView() {
+  const config = assistantConfig();
+  return { provider: config.provider, model: config.model, baseUrl: config.baseUrl, systemPrompt: config.systemPrompt, dailyLimit: config.dailyLimit, hasKey: Boolean(config.apiKey), envKey: config.envKey };
+}
+
+app.get('/api/admin/state', requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ db: state.db, orders: state.orders, messages: state.messages, rev: state.rev, assistant: adminAssistantView(), limits: { videoMb: Math.round(MAX_VIDEO_BYTES / 1024 / 1024) } });
+});
+
+function isValidDb(db) {
+  return Boolean(
+    db && typeof db === 'object' && db.settings && typeof db.settings === 'object' && db.home && db.pages &&
+      Array.isArray(db.categories) && Array.isArray(db.products) && Array.isArray(db.articles ?? []) &&
+      db.products.every((item) => item && typeof item.id === 'string' && typeof item.slug === 'string' && item.slug) &&
+      db.categories.every((item) => item && typeof item.id === 'string' && typeof item.slug === 'string' && item.slug)
+  );
+}
+
+app.put('/api/admin/db', requireAdmin, json, async (req, res) => {
+  const { db, rev } = req.body || {};
+  if (Number(rev) !== state.rev) return res.status(409).json({ error: 'stale', rev: state.rev });
+  if (!isValidDb(db)) return res.status(400).json({ error: 'invalid_db' });
+  db.articles = db.articles || [];
+  state.db = db;
+  state.rev += 1;
+  state.private.rev = state.rev;
+  await writeJson(files.db, state.db);
+  await writeJson(files.private, state.private);
+  res.json({ rev: state.rev });
+});
+
+app.put('/api/admin/assistant', requireAdmin, json, async (req, res) => {
+  const body = req.body || {};
+  const current = state.private.assistant || {};
+  const next = {
+    provider: body.provider === 'openai' ? 'openai' : 'anthropic',
+    model: clip(body.model, 80),
+    baseUrl: clip(body.baseUrl, 200),
+    systemPrompt: clip(body.systemPrompt, 6000),
+    dailyLimit: Math.min(5000, Math.max(1, Number.parseInt(body.dailyLimit, 10) || 300)),
+    apiKey: current.apiKey || '',
+  };
+  if (typeof body.apiKey === 'string' && body.apiKey.trim()) next.apiKey = body.apiKey.trim().slice(0, 400);
+  if (body.clearKey === true) next.apiKey = '';
+  state.private.assistant = next;
+  await writeJson(files.private, state.private);
+  res.json({ assistant: adminAssistantView() });
+});
+
+const ORDER_STATUSES = ['new', 'processing', 'shipped', 'done', 'cancelled'];
+app.patch('/api/admin/orders/:id', requireAdmin, json, async (req, res) => {
+  const order = state.orders.find((item) => item.id === req.params.id);
+  if (!order) return res.status(404).json({ error: 'not_found' });
+  if (ORDER_STATUSES.includes(req.body?.status)) order.status = req.body.status;
+  if (typeof req.body?.note === 'string') order.note = clip(req.body.note, 2000);
+  await writeJson(files.orders, state.orders);
+  res.json({ order });
+});
+app.delete('/api/admin/orders/:id', requireAdmin, async (req, res) => {
+  state.orders = state.orders.filter((item) => item.id !== req.params.id);
+  await writeJson(files.orders, state.orders);
+  res.json({ ok: true });
+});
+app.patch('/api/admin/messages/:id', requireAdmin, json, async (req, res) => {
+  const message = state.messages.find((item) => item.id === req.params.id);
+  if (!message) return res.status(404).json({ error: 'not_found' });
+  if (typeof req.body?.read === 'boolean') message.read = req.body.read;
+  await writeJson(files.messages, state.messages);
+  res.json({ message });
+});
+app.delete('/api/admin/messages/:id', requireAdmin, async (req, res) => {
+  state.messages = state.messages.filter((item) => item.id !== req.params.id);
+  await writeJson(files.messages, state.messages);
+  res.json({ ok: true });
+});
+
+const IMAGE_TYPES = { 'image/webp': 'webp', 'image/jpeg': 'jpg', 'image/png': 'png' };
+const VIDEO_TYPES = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov' };
+
+// Перевірка перших байтів файлу: тип із заголовка запиту може бути будь-яким.
+function looksLikeMedia(buffer, ext) {
+  if (ext === 'png') return buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (ext === 'jpg') return buffer[0] === 0xff && buffer[1] === 0xd8;
+  if (ext === 'webp') return buffer.subarray(0, 4).toString() === 'RIFF' && buffer.subarray(8, 12).toString() === 'WEBP';
+  if (ext === 'mp4' || ext === 'mov') return buffer.subarray(4, 8).toString() === 'ftyp';
+  if (ext === 'webm') return buffer.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+  return false;
+}
+
+app.post('/api/admin/upload', requireAdmin, async (req, res) => {
+  const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const isVideo = type in VIDEO_TYPES;
+  const ext = IMAGE_TYPES[type] || VIDEO_TYPES[type];
+  if (!ext) return res.status(415).json({ error: 'unsupported_type' });
+  const limit = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+  const name = `${Date.now().toString(36)}-${crypto.randomBytes(5).toString('hex')}.${ext}`;
+  const target = path.join(UPLOAD_DIR, name);
+  let size = 0;
+  const guard = new Transform({
+    transform(chunk, encoding, callback) {
+      size += chunk.length;
+      callback(size > limit ? new Error('too_large') : null, chunk);
+    },
+  });
+  try {
+    await pipeline(req, guard, fs.createWriteStream(target));
+    const handle = await fsp.open(target, 'r');
+    const head = Buffer.alloc(16);
+    await handle.read(head, 0, 16, 0);
+    await handle.close();
+    if (!looksLikeMedia(head, ext)) throw new Error('wrong_content');
+    res.json({ url: `uploads/${name}`, size });
+  } catch (error) {
+    await fsp.rm(target, { force: true });
+    const code = error.message === 'too_large' ? 413 : 400;
+    res.status(code).json({ error: error.message === 'too_large' ? 'too_large' : 'bad_file', limitMb: Math.round(limit / 1024 / 1024) });
+  }
+});
+
+app.use('/api', (req, res) => res.status(404).json({ error: 'not_found' }));
+
+// ---------- Службові файли для пошуковиків ----------
+
+const siteUrlOf = (req) => SITE_URL || `${req.protocol}://${req.get('host')}`;
+
+app.get('/robots.txt', (req, res) => {
+  res.type('text').send(`User-agent: *\nAllow: /\nDisallow: /admin/\nDisallow: /api/\nDisallow: /cart\nDisallow: /pl/cart\nDisallow: /en/cart\n\nSitemap: ${siteUrlOf(req)}/sitemap.xml\n`);
+});
+
+app.get('/sitemap.xml', (req, res) => {
+  const base = siteUrlOf(req);
+  const routes = [
+    { name: 'home' }, { name: 'catalog' }, { name: 'articles' }, { name: 'about' }, { name: 'info' }, { name: 'contacts' },
+    ...state.db.categories.map((item) => ({ name: 'catalog', query: { cat: item.slug } })),
+    ...state.db.products.map((item) => ({ name: 'product', slug: item.slug })),
+    ...(state.db.articles || []).filter((item) => item.published !== false).map((item) => ({ name: 'article', slug: item.slug })),
+  ];
+  const xml = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const locate = (route, lang) => {
+    const urls = buildUrls('/', false, lang);
+    if (route.name === 'catalog') return urls.catalog(route.query || {});
+    if (route.name === 'product') return urls.product(route.slug);
+    if (route.name === 'articles') return urls.articles();
+    if (route.name === 'article') return urls.article(route.slug);
+    return route.name === 'home' ? urls.home() : urls.page(route.name);
+  };
+  const entries = routes.flatMap((route) =>
+    LANGS.map(
+      (lang) => `<url><loc>${xml(base + locate(route, lang))}</loc>${LANGS.map((alt) => `<xhtml:link rel="alternate" hreflang="${alt}" href="${xml(base + locate(route, alt))}"/>`).join('')}</url>`
+    )
+  );
+  res.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${entries.join('\n')}\n</urlset>\n`);
+});
+
+app.get('/llms.txt', (req, res) => {
+  const base = siteUrlOf(req);
+  const s = state.db.settings;
+  const urls = buildUrls('/', false, 'en');
+  const lines = [
+    `# ${s.siteName}`,
+    '',
+    `> ${pick(s.seo?.description, 'en')}`,
+    '',
+    '## Pages',
+    `- [Catalog](${base}${urls.catalog()})`,
+    `- [Knowledge](${base}${urls.articles()})`,
+    `- [About](${base}${urls.page('about')})`,
+    `- [Delivery and payment](${base}${urls.page('info')})`,
+    `- [Contact](${base}${urls.page('contacts')})`,
+    '',
+    '## Products',
+    ...state.db.products.map((item) => `- [${item.name}](${base}${urls.product(item.slug)}): ${pick(item.short, 'en')}`),
+    '',
+  ];
+  res.type('text/plain; charset=utf-8').send(lines.join('\n'));
+});
+
+// ---------- Сторінки ----------
+
+const SIMPLE_PAGES = new Set(['catalog', 'articles', 'about', 'info', 'contacts', 'cart']);
+
+function resolveRoute(segments, query) {
+  const text = (value) => (typeof value === 'string' ? value.slice(0, 120) : '');
+  const [first, second, ...rest] = segments;
+  if (!first) return { name: 'home' };
+  if (rest.length) return { name: 'notfound' };
+  if (first === 'product' && second) return { name: 'product', slug: second };
+  if (first === 'articles' && second) return { name: 'article', slug: second };
+  if (second) return { name: 'notfound' };
+  if (first === 'catalog') return { name: 'catalog', query: { cat: text(query.cat), q: text(query.q), sort: text(query.sort), page: text(query.page) } };
+  if (SIMPLE_PAGES.has(first)) return { name: first };
+  return { name: 'notfound' };
+}
+
+app.get('*', (req, res) => {
+  let segments = req.path.split('/').filter(Boolean).map((part) => {
+    try {
+      return decodeURIComponent(part);
+    } catch {
+      return part;
+    }
+  });
+  let lang = DEFAULT_LANG;
+  if (LANGS.includes(segments[0])) {
+    lang = segments[0];
+    segments = segments.slice(1);
+    if (lang === DEFAULT_LANG) return res.redirect(301, `/${segments.join('/')}`);
+    if (!segments.length && !req.path.endsWith('/')) return res.redirect(301, `/${lang}/`);
+  }
+  if (segments.length && req.path.endsWith('/')) {
+    const search = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
+    return res.redirect(301, req.path.replace(/\/+$/, '') + search);
+  }
+  const route = resolveRoute(segments, req.query);
+  const ctx = createCtx({ mode: 'server', base: '/', lang, db: state.db, siteUrl: siteUrlOf(req), route, version: VERSION });
+  const page = renderPage(ctx);
+  res.status(page.status).setHeader('Cache-Control', 'no-cache');
+  res.type('html').send(renderDocument(ctx, page));
+});
+
+app.use((error, req, res, next) => {
+  if (error?.status === 404 || error?.code === 'ENOENT') return res.status(404).type('text').send('Not found');
+  if (error?.type === 'entity.too.large') return res.status(413).json({ error: 'too_large' });
+  console.error('[luna] error:', error);
+  if (res.headersSent) return next(error);
+  res.status(500).type('text').send('Server error');
+});
+
+loadState();
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`[luna] http://localhost:${PORT}  дані: ${DATA_DIR}`);
+});
