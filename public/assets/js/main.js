@@ -725,6 +725,30 @@ function saveDraftSoon() {
   draftTimer = setTimeout(saveDraft, 600);
 }
 
+// ---------- Поява секцій під час прокручування ----------
+
+let revealObserver = null;
+/** Ховає лише ті секції, які ще нижче екрана, і показує їх, коли до них дійшли. Без анімації, якщо її вимкнено в системі. */
+function initReveal() {
+  if (!('IntersectionObserver' in window) || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  revealObserver?.disconnect();
+  revealObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        entry.target.classList.add('is-in');
+        revealObserver.unobserve(entry.target);
+      }
+    },
+    { rootMargin: '0px 0px -6% 0px' }
+  );
+  for (const node of $$('.section > .wrap')) {
+    if (node.classList.contains('reveal') || node.getBoundingClientRect().top < innerHeight * 0.92) continue;
+    node.classList.add('reveal');
+    revealObserver.observe(node);
+  }
+}
+
 // ---------- Запуск ----------
 
 async function start() {
@@ -733,6 +757,7 @@ async function start() {
   updateCartBadge();
   applyCurrency();
   syncThemeButton();
+  initReveal();
 
   const needsData = pageName === 'cart' || MODE === 'static';
   if (!needsData) return;
@@ -758,6 +783,7 @@ async function start() {
       document.title = page.title;
       updateCartBadge();
       syncThemeButton();
+      initReveal();
     }
     applyCurrency();
   }
