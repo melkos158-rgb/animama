@@ -134,13 +134,24 @@ app.use((req, res, next) => {
 });
 
 app.get('/healthz', (req, res) => res.type('text').send('ok'));
-app.use('/assets', express.static(path.join(PUBLIC_DIR, 'assets'), { maxAge: '1h', fallthrough: false }));
+app.use('/assets', express.static(path.join(PUBLIC_DIR, 'assets'), {
+  maxAge: '1h',
+  fallthrough: false,
+  // Скрипти й стилі браузер перевіряє щоразу (швидко, через ETag), щоб після оновлення не лишалась стара версія.
+  setHeaders: (res, file) => {
+    if (/\.(js|css)$/.test(file)) res.setHeader('Cache-Control', 'no-cache');
+  },
+}));
 app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '30d', fallthrough: false, index: false }));
 app.get(['/admin', '/admin/'], (req, res) => {
   if (req.path === '/admin') return res.redirect(301, '/admin/');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Robots-Tag', 'noindex, nofollow');
-  res.sendFile(path.join(PUBLIC_DIR, 'admin', 'index.html'));
+  // Версія в адресах файлів: після оновлення сайту браузер не тримає стару адмінку в кеші.
+  const html = fs.readFileSync(path.join(PUBLIC_DIR, 'admin', 'index.html'), 'utf8')
+    .replace('admin.css"', `admin.css?v=${VERSION}"`)
+    .replace('admin/app.js"', `admin/app.js?v=${VERSION}"`);
+  res.type('html').send(html);
 });
 
 // Публічні форми приймають лише невеликі запити. Великий обсяг дозволено тільки для збереження даних з адмінки, після перевірки входу.
