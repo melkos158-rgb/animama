@@ -380,6 +380,7 @@ export function mountForm(host, config) {
     const empty = field.type === 'number' ? !(Number(value) > 0) : !text;
     if (field.required && empty) return field.requiredMessage || `Заповніть поле «${field.label}»`;
     if (field.type === 'number' && text && (Number.isNaN(Number(value)) || Number(value) < (field.min ?? 0))) return `Вкажіть число від ${field.min ?? 0}`;
+    if (field.type === 'color' && !/^#[0-9a-f]{6}$/i.test(text)) return 'Вкажіть колір у форматі #RRGGBB, наприклад #1450CC';
     if (field.type === 'slug' && text && !SLUG_RE.test(text)) return 'Лише латинські літери, цифри й дефіси, наприклад coral-boswellia';
     if (field.validate) return field.validate(value, draft) || '';
     return '';
@@ -412,6 +413,22 @@ export function mountForm(host, config) {
       case 'icon':
         input = `<select ${common}>${CONTENT_ICONS.concat('message').map((name) => `<option value="${name}"${name === text ? ' selected' : ''}>${esc(ICON_NAMES[name] || name)}</option>`).join('')}</select>`;
         break;
+      case 'color': {
+        const hex = /^#[0-9a-f]{6}$/i.test(text) ? text.toLowerCase() : '#000000';
+        return `<div class="field" data-field="${esc(prefix + field.key)}">
+          <label for="${id}">${esc(field.label)}</label>
+          <div class="color-field"><input type="color" value="${hex}" data-path="${esc(path)}" data-type="color" aria-label="${esc(field.label)}: вибрати колір"><input ${common} type="text" value="${esc(text)}" data-type="color" spellcheck="false" maxlength="7" placeholder="#1450CC"></div>
+          ${field.hint ? `<p class="field__hint" id="${id}-hint">${esc(field.hint)}</p>` : ''}
+          <p class="field__error" id="${id}-error" role="alert"${error ? '' : ' hidden'}>${esc(error)}</p>
+        </div>`;
+      }
+      case 'range':
+        return `<div class="field" data-field="${esc(prefix + field.key)}">
+          <label for="${id}">${esc(field.label)}: <output data-output="${esc(path)}">${esc(text)}${esc(field.unit || '')}</output></label>
+          <input ${common} type="range" min="${field.min}" max="${field.max}" step="${field.step || 1}" value="${esc(text)}" data-type="number" data-unit="${esc(field.unit || '')}">
+          ${field.hint ? `<p class="field__hint" id="${id}-hint">${esc(field.hint)}</p>` : ''}
+          <p class="field__error" id="${id}-error" role="alert" hidden></p>
+        </div>`;
       case 'toggle':
         return `<div class="field" data-field="${esc(prefix + field.key)}"><label class="toggle"><input ${common} type="checkbox" data-type="toggle"${value ? ' checked' : ''}><span>${esc(field.label)}</span></label>${field.hint ? `<p class="field__hint" id="${id}-hint">${esc(field.hint)}</p>` : ''}</div>`;
       case 'image':
@@ -549,6 +566,7 @@ export function mountForm(host, config) {
 
   function markDirty() {
     dirty = true;
+    config.onChange?.(draft);
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => drafts.write(draft), 800);
   }
@@ -586,6 +604,18 @@ export function mountForm(host, config) {
     if (target.dataset.type === 'number') value = target.value === '' ? 0 : Number(target.value);
     if (target.dataset.type === 'toggle') value = target.checked;
     if (target.dataset.type === 'badge') value = target.value ? [target.value] : [];
+    if (target.dataset.type === 'color') {
+      value = value.trim();
+      if (value && !value.startsWith('#')) value = `#${value}`;
+      // Палітра й текстове поле показують той самий колір.
+      for (const twin of host.querySelectorAll(`[data-path="${CSS.escape(path)}"]`)) {
+        if (twin !== target && /^#[0-9a-f]{6}$/i.test(value)) twin.value = twin.type === 'color' ? value.toLowerCase() : value.toUpperCase();
+      }
+    }
+    if (target.type === 'range') {
+      const out = host.querySelector(`[data-output="${CSS.escape(path)}"]`);
+      if (out) out.textContent = `${target.value}${target.dataset.unit || ''}`;
+    }
     setPath(draft, path, value);
     if (target.dataset.type === 'slug') autoSlug = false;
     const slugField = config.fields.find((field) => field.type === 'slug');
@@ -782,7 +812,18 @@ export function mountForm(host, config) {
   });
 
   render();
-  return { isDirty: () => dirty, title: config.title || '' };
+  config.onChange?.(draft);
+  return {
+    isDirty: () => dirty,
+    title: config.title || '',
+    /** Підставляє нові значення у форму, ніби їх ввели вручну (наприклад, готовий набір кольорів). */
+    replace(next) {
+      draft = clone(next);
+      errors.clear();
+      markDirty();
+      render();
+    },
+  };
 }
 
 // ---------- Рушій списків ----------

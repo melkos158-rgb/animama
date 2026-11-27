@@ -1,6 +1,7 @@
 // Рендер вітрини. Один і той самий код працює на сервері (SSR), у збірці статичної
 // демо-версії та в браузері, коли сторінку треба перемалювати з даних.
 
+import { themeCss, themeFontFiles } from './theme.js';
 import { esc, richText, firstParagraph, normalize, telHref, telegramHref, safeUrl, formatDate } from './util.js';
 import { icon } from './icons.js';
 import { logo } from './brand.js';
@@ -1053,6 +1054,8 @@ ${ogImage ? `<meta property="og:image" content="${esc(ogImage)}">\n<meta name="t
 <link rel="preload" href="${a(`assets/fonts/cormorant-garamond-${fontSubset}-600-normal.woff2`)}" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="${a(`assets/fonts/nunito-sans-${fontSubset}-wght-normal.woff2`)}" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="${a('assets/css/site.css')}${v}">
+${themeFontFiles(s.design).map((file) => `<link rel="stylesheet" href="${a(`assets/fonts/${file}`)}" data-theme-font>`).join('\n')}
+<style id="luna-theme">${themeCss(s.design).replace(/</g, '')}</style>
 <script src="${a('assets/js/boot.js')}${v}"></script>
 ${ld}
 </head>

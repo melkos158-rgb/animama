@@ -1,4 +1,5 @@
 // Клієнтська частина вітрини: кошик, пошук, валюта, тема, форми, чат-консультант.
+import { themeCss, themeFontFiles } from './theme.js';
 import { createCtx, renderPage, renderShell, renderCartView, renderOrderSuccess, renderSearchResults } from './render.js';
 import { MODE, BASE, loadPublicDb, submitOrder, submitMessage, askAssistant, demoActive } from './data.js';
 import { tr, pick, priceIn, formatMoney, CURRENCIES, CURRENCY_SIGNS } from './i18n.js';
@@ -750,6 +751,37 @@ function restoreContactDraft() {
   }
 }
 
+// ---------- Попередній перегляд оформлення з адмінки ----------
+
+/** Коли сайт відкрито в рамці адмінки, він одразу показує зміни кольорів, шрифтів і розмірів. */
+function initDesignPreview() {
+  if (window.parent === window) return;
+  window.addEventListener('message', (event) => {
+    if (event.origin !== location.origin || event.data?.type !== 'luna:design') return;
+    const design = event.data.design;
+    let style = $('#luna-theme');
+    if (!style) {
+      style = document.createElement('style');
+      style.id = 'luna-theme';
+      document.head.append(style);
+    }
+    style.textContent = themeCss(design).replace(/</g, '');
+    for (const link of $$('link[data-theme-font]')) link.remove();
+    for (const file of themeFontFiles(design)) {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = `${BASE}assets/fonts/${file}`;
+      link.dataset.themeFont = '';
+      document.head.append(link);
+    }
+    if (event.data.mode === 'light' || event.data.mode === 'dark') {
+      html.dataset.theme = event.data.mode;
+      syncThemeButton();
+    }
+  });
+  window.parent.postMessage({ type: 'luna:preview-ready' }, location.origin);
+}
+
 // ---------- Поява секцій під час прокручування ----------
 
 let revealObserver = null;
@@ -784,6 +816,7 @@ async function start() {
   syncThemeButton();
   initReveal();
   restoreContactDraft();
+  initDesignPreview();
 
   const needsData = pageName === 'cart' || MODE === 'static';
   if (!needsData) return;

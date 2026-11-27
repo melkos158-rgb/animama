@@ -3,6 +3,7 @@
 import { esc, uid, clone, formatDate } from '../util.js';
 import { icon } from '../icons.js';
 import { logo } from '../brand.js';
+import { FONTS, DEFAULT_DESIGN, normalizeDesign } from '../theme.js';
 import { pick, formatMoney, CURRENCIES, LANG_NAMES } from '../i18n.js';
 import { store, IS_DEMO, DEMO_PASSWORD, $, $$, toast, errorToast, confirmDialog, initTooltips, busy, mountForm, mountList, getPath, setPath } from './core.js';
 
@@ -103,6 +104,7 @@ const NAV = [
   ['/articles', 'file-text', 'Статті'],
   ['/messages', 'inbox', 'Повідомлення', () => state.messages.filter((item) => !item.read).length],
   ['/site/home', 'monitor', 'Сайт'],
+  ['/design', 'sliders', 'Дизайн'],
   ['/assistant', 'sparkles', 'ШІ-консультант'],
 ];
 
@@ -827,6 +829,160 @@ function viewAssistant() {
   });
 }
 
+// ---------- Дизайн (шаблон: налаштування з попереднім переглядом) ----------
+
+const PRESETS = {
+  'Luna (стандарт)': DEFAULT_DESIGN,
+  'Бірюзовий': { ...DEFAULT_DESIGN, gradient: true, light: { ...DEFAULT_DESIGN.light, bg: '#F2FBFA', bg2: '#DDF3F0', tint: '#E3F5F2', accent: '#0F7C74', ink: '#0B2826', ink2: '#3E5E5B', line: '#CDE6E2' }, dark: { ...DEFAULT_DESIGN.dark, bg: '#041210', bg2: '#08211E', surface: '#0A1C1A', tint: '#0D2421', accent: '#5FD3C6', line: '#183A36' } },
+  'Лавандовий': { ...DEFAULT_DESIGN, gradient: true, light: { ...DEFAULT_DESIGN.light, bg: '#F8F6FE', bg2: '#ECE6FC', tint: '#EFEAFD', accent: '#5B3FD1', ink: '#1C1440', ink2: '#57507A', line: '#DFD8F5' }, dark: { ...DEFAULT_DESIGN.dark, bg: '#0A0716', bg2: '#16102E', surface: '#120D24', tint: '#18122E', accent: '#A996FF', line: '#2A2148' } },
+  'Тепла пудра': { ...DEFAULT_DESIGN, fontDisplay: 'playfair-display', fontBody: 'manrope', light: { ...DEFAULT_DESIGN.light, bg: '#FCF8F5', bg2: '#F6EAE2', tint: '#F7EEE8', accent: '#B4533C', ink: '#2B1A14', ink2: '#6B5249', line: '#EBDDD4' }, dark: { ...DEFAULT_DESIGN.dark, bg: '#120B08', bg2: '#21140F', surface: '#1A110D', tint: '#221611', accent: '#F0A38C', line: '#3A2820' } },
+  'Строгий мінімалізм': { ...DEFAULT_DESIGN, fontDisplay: 'inter', fontBody: 'inter', radius: 6, buttonShape: 'square', headingScale: 0.9, light: { ...DEFAULT_DESIGN.light, bg: '#FFFFFF', bg2: '#F3F4F6', tint: '#F4F5F7', accent: '#111827', ink: '#111827', ink2: '#4B5563', line: '#E5E7EB' }, dark: { ...DEFAULT_DESIGN.dark, bg: '#0A0A0A', bg2: '#141414', surface: '#121212', tint: '#171717', accent: '#F5F5F5', onAccent: '#0A0A0A', ink: '#F5F5F5', ink2: '#A3A3A3', line: '#262626' } },
+};
+
+function colorFields(mode) {
+  return [
+    { key: `${mode}.bg`, label: 'Фон сторінки', type: 'color', half: true },
+    { key: `${mode}.bg2`, label: 'Другий колір градієнта', type: 'color', half: true },
+    { key: `${mode}.surface`, label: 'Картки й форми', type: 'color', half: true },
+    { key: `${mode}.tint`, label: 'Кольорові смуги', type: 'color', half: true },
+    { key: `${mode}.accent`, label: 'Кнопки й акценти', type: 'color', half: true },
+    { key: `${mode}.onAccent`, label: 'Текст на кнопках', type: 'color', half: true },
+    { key: `${mode}.ink`, label: 'Основний текст', type: 'color', half: true },
+    { key: `${mode}.ink2`, label: 'Другорядний текст', type: 'color', half: true },
+    { key: `${mode}.line`, label: 'Лінії й рамки', type: 'color', half: true },
+  ];
+}
+
+function contrast(a, b) {
+  const lum = (hex) => {
+    const [r, g, bl] = [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16) / 255).map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m);
+  return (x + 0.05) / (y + 0.05);
+}
+
+function viewDesign() {
+  const fontOptions = Object.entries(FONTS).map(([value, item]) => ({ value, label: item.label }));
+  let previewMode = 'light';
+  let previewPage = '';
+  let latest = normalizeDesign(state.db.settings.design || {});
+  const main = setMain(`${head('Дизайн', 'Кольори, фон, шрифти й розміри сайту. Праворуч одразу видно, як це виглядатиме. Відвідувачі побачать зміни після збереження.')}
+    <div class="design">
+      <div class="design__form">
+        <div class="design__presets"><span class="field__label">Готові набори</span><div class="design__preset-list">${Object.keys(PRESETS).map((name) => `<button type="button" class="btn btn--outline" data-preset="${esc(name)}">${esc(name)}</button>`).join('')}</div></div>
+        <div class="banner banner--warn" data-contrast hidden></div>
+        <div data-form-host></div>
+      </div>
+      <aside class="design__preview" aria-label="Попередній перегляд">
+        <div class="design__bar">
+          <div class="langs" role="group" aria-label="Тема перегляду"><button type="button" aria-pressed="true" data-pmode="light">День</button><button type="button" aria-pressed="false" data-pmode="dark">Ніч</button></div>
+          <div class="langs" role="group" aria-label="Ширина перегляду"><button type="button" aria-pressed="true" data-pwidth="desktop">Комп’ютер</button><button type="button" aria-pressed="false" data-pwidth="mobile">Телефон</button></div>
+          <label class="sr-only" for="design-page">Сторінка перегляду</label>
+          <select id="design-page" class="design__page" data-ppage><option value="">Головна</option><option value="catalog">Каталог</option><option value="product/coral-boswellia">Товар</option><option value="about">Про нас</option><option value="contacts">Контакти</option></select>
+        </div>
+        <div class="design__frame" data-frame-wrap><iframe title="Попередній перегляд сайту" src="../?preview=1" data-preview loading="eager"></iframe></div>
+      </aside>
+    </div>`);
+  const frame = $('[data-preview]', main);
+  const wrap = $('[data-frame-wrap]', main);
+  // Режим «Комп’ютер»: сторінка малюється шириною 1280 px і зменшується до розміру рамки.
+  const fit = () => {
+    const mobile = wrap.classList.contains('design__frame--mobile');
+    const width = mobile ? wrap.clientWidth : 1280;
+    const scale = mobile ? 1 : wrap.clientWidth / 1280;
+    frame.style.width = `${width}px`;
+    frame.style.height = `${wrap.clientHeight / scale}px`;
+    frame.style.transform = scale === 1 ? '' : `scale(${scale})`;
+  };
+  new ResizeObserver(fit).observe(wrap);
+  const send = () => frame.contentWindow?.postMessage({ type: 'luna:design', design: latest, mode: previewMode }, location.origin);
+  const onReady = (event) => {
+    if (!frame.isConnected) return window.removeEventListener('message', onReady);
+    if (event.origin === location.origin && event.data?.type === 'luna:preview-ready') send();
+  };
+  window.addEventListener('message', onReady);
+  frame.addEventListener('load', send);
+  const checkContrast = () => {
+    const warn = $('[data-contrast]', main);
+    const problems = [];
+    for (const [mode, name] of [['light', 'денній'], ['dark', 'нічній']]) {
+      const p = latest[mode];
+      if (contrast(p.ink, p.bg) < 4.5) problems.push(`у ${name} темі основний текст погано видно на фоні`);
+      if (contrast(p.onAccent, p.accent) < 4.5) problems.push(`у ${name} темі текст на кнопках погано читається`);
+    }
+    warn.hidden = !problems.length;
+    warn.textContent = problems.length ? `Зверніть увагу: ${problems.join('; ')}. Спробуйте темніший або світліший колір.` : '';
+  };
+  const form = mountForm($('[data-form-host]', main), {
+    id: 'design',
+    title: 'Дизайн',
+    value: latest,
+    fields: [
+      { group: 'Фон' },
+      { key: 'gradient', label: 'Градієнт на фоні сторінки', type: 'toggle', hint: 'Фон плавно переходить від «Фону сторінки» до «Другого кольору градієнта».' },
+      { key: 'gradientAngle', label: 'Напрям градієнта', type: 'range', min: 0, max: 360, step: 15, unit: '°' },
+      { group: 'Кольори денної теми' },
+      ...colorFields('light'),
+      { group: 'Кольори нічної теми' },
+      ...colorFields('dark'),
+      { group: 'Шрифти' },
+      { key: 'fontDisplay', label: 'Шрифт заголовків', type: 'select', options: fontOptions },
+      { key: 'fontBody', label: 'Шрифт тексту й кнопок', type: 'select', options: fontOptions },
+      { group: 'Розміри й форма' },
+      { key: 'baseSize', label: 'Розмір тексту', type: 'range', min: 14, max: 21, step: 1, unit: ' px' },
+      { key: 'headingScale', label: 'Розмір заголовків', type: 'range', min: 0.8, max: 1.3, step: 0.05, unit: '×' },
+      { key: 'radius', label: 'Заокруглення карток', type: 'range', min: 0, max: 32, step: 2, unit: ' px' },
+      { key: 'buttonShape', label: 'Форма кнопок', type: 'select', options: [{ value: 'pill', label: 'Овальні' }, { value: 'rounded', label: 'Заокруглені' }, { value: 'square', label: 'Прямокутні' }] },
+      { key: 'buttonHeight', label: 'Висота кнопок', type: 'range', min: 44, max: 60, step: 2, unit: ' px' },
+    ],
+    onChange(draft) {
+      latest = normalizeDesign(draft);
+      send();
+      checkContrast();
+    },
+    async onSubmit(draft) {
+      state.db.settings.design = normalizeDesign(draft);
+      await saveDb('Дизайн збережено. Оновіть сайт, щоб побачити зміни.');
+    },
+    onCancel: () => viewDesign(),
+    danger: {
+      label: 'Повернути стандартне оформлення',
+      text: 'Кольори, шрифти й розміри повернуться до початкових Luna.',
+      title: 'Повернути стандартне оформлення?',
+      body: 'Ваші кольори, шрифти й розміри буде замінено початковими. Тексти й товари не зміняться.',
+      confirm: 'Повернути стандартне',
+      async onDelete() {
+        delete state.db.settings.design;
+        await saveDb('Стандартне оформлення повернуто');
+        viewDesign();
+      },
+    },
+  });
+  current.form = form;
+  main.addEventListener('click', (event) => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.preset) {
+      form.replace(normalizeDesign(PRESETS[button.dataset.preset]));
+      toast(`Набір «${button.dataset.preset}» підставлено. Натисніть «Зберегти зміни», щоб застосувати на сайті.`);
+    } else if (button.dataset.pmode) {
+      previewMode = button.dataset.pmode;
+      for (const other of $$('[data-pmode]', main)) other.setAttribute('aria-pressed', String(other === button));
+      send();
+    } else if (button.dataset.pwidth) {
+      wrap.classList.toggle('design__frame--mobile', button.dataset.pwidth === 'mobile');
+      fit();
+      for (const other of $$('[data-pwidth]', main)) other.setAttribute('aria-pressed', String(other === button));
+    }
+  });
+  $('[data-ppage]', main).addEventListener('change', (event) => {
+    previewPage = event.target.value;
+    frame.src = `../${previewPage}${previewPage ? '' : ''}?preview=1`;
+  });
+  checkContrast();
+}
+
 function viewMissing(title, href, label) {
   setMain(`<div class="frame"><div class="empty"><h1 class="empty__title">${esc(title)}</h1><p>Можливо, запис уже видалили.</p><a class="btn btn--primary" href="#${href}">${esc(label)}</a></div></div>`);
 }
@@ -846,6 +1002,7 @@ const ROUTES = [
   [/^\/messages$/, viewMessages],
   [/^\/site\/([a-z]+)$/, viewSite],
   [/^\/assistant$/, viewAssistant],
+  [/^\/design$/, viewDesign],
 ];
 
 async function onRoute() {
