@@ -241,11 +241,13 @@ app.post('/api/messages', json, async (req, res) => {
 
 function assistantConfig() {
   const saved = state.private.assistant || {};
-  const provider = saved.provider === 'openai' ? 'openai' : 'anthropic';
+  // Змінні середовища мають пріоритет: так консультанта можна налаштувати прямо в Railway.
+  const providerRaw = process.env.AI_PROVIDER || saved.provider;
+  const provider = providerRaw === 'openai' ? 'openai' : 'anthropic';
   return {
     provider,
-    model: saved.model || (provider === 'anthropic' ? 'claude-haiku-5-5' : ''),
-    baseUrl: String(saved.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, ''),
+    model: process.env.AI_MODEL || saved.model || (provider === 'anthropic' ? 'claude-haiku-5-5' : 'gpt-4o-mini'),
+    baseUrl: String(process.env.AI_BASE_URL || saved.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, ''),
     systemPrompt: saved.systemPrompt || '',
     dailyLimit: Number(saved.dailyLimit) || 300,
     apiKey: process.env.AI_API_KEY || saved.apiKey || '',

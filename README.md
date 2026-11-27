@@ -58,6 +58,9 @@ ADMIN_PASSWORD=ваш-пароль npm start
 | `SITE_URL` | Адреса сайту для canonical, sitemap і Open Graph, наприклад `https://luna.example` | адреса запиту |
 | `DATA_DIR` | Папка з даними й завантаженими файлами | `.data`, або Volume на Railway |
 | `AI_API_KEY` | Ключ ШІ-сервісу. Має пріоритет над ключем з адмінки | немає |
+| `AI_PROVIDER` | `openai` або `anthropic` | з адмінки, інакше `anthropic` |
+| `AI_MODEL` | Назва моделі, наприклад `gpt-4o-mini` | з адмінки |
+| `AI_BASE_URL` | Адреса API, сумісного з OpenAI | `https://api.openai.com/v1` |
 | `MAX_VIDEO_MB` | Найбільший розмір відеофайлу | `200` |
 
 ## Запуск на Railway
