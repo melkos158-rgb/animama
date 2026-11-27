@@ -440,7 +440,7 @@ ${picks.length ? `<section class="section section--tint" aria-labelledby="featur
   </div>
   <div class="product-grid">${picks.map((item) => productCard(ctx, item)).join('')}</div>
 </div></section>` : ''}
-${stepItems ? `<section class="section" aria-labelledby="steps-title"><div class="wrap">
+${stepItems ? `<section class="section section--night" aria-labelledby="steps-title"><div class="wrap">
   <h2 class="section__title" id="steps-title">${esc(ctx.loc(steps.title))}</h2>
   <ol class="steps">${stepItems}</ol>
   ${videoHtml ? `<div class="home-video"><div class="home-video__copy"><h3>${esc(ctx.loc(video.title))}</h3>${ctx.loc(video.text) ? `<p>${esc(ctx.loc(video.text))}</p>` : ''}</div>${videoHtml}</div>` : ''}
