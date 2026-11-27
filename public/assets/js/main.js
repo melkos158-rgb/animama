@@ -196,6 +196,7 @@ function cartLines() {
 }
 
 const DRAFT_KEY = 'luna:checkout';
+const CONTACT_DRAFT_KEY = 'luna:contact';
 
 function renderCartPage() {
   const rootEl = $('[data-cart-root]');
@@ -355,6 +356,7 @@ async function submitContact(form) {
   try {
     await submitMessage({ name: data.name.trim(), contact: data.contact.trim(), message: data.message.trim(), lang });
     form.reset();
+    store.remove(CONTACT_DRAFT_KEY);
     $('[data-form-status]', form).innerHTML = `<div class="notice notice--ok" role="status"><p><strong>${esc(t('contact.successTitle'))}</strong></p><p>${esc(t('contact.successText'))}</p></div>`;
   } catch (error) {
     showFormError(form, 'contact.failed', error, () => submitContact(form));
@@ -667,6 +669,7 @@ function bindEvents() {
       catalogTimer = setTimeout(() => softCatalog(catalogUrlFromForm(target.form), { push: false }), 300);
     }
     if (target.closest('[data-checkout-form]')) saveDraftSoon();
+    if (target.closest('[data-contact-form]')) saveContactDraftSoon();
   });
 
   document.addEventListener('change', (event) => {
@@ -725,6 +728,28 @@ function saveDraftSoon() {
   draftTimer = setTimeout(saveDraft, 600);
 }
 
+// Чернетка листа з форми контактів: випадкове оновлення сторінки не стирає набраний текст.
+let contactTimer = 0;
+function saveContactDraftSoon() {
+  clearTimeout(contactTimer);
+  contactTimer = setTimeout(() => {
+    const form = $('[data-contact-form]');
+    if (!form) return;
+    const { website, ...data } = readForm(form);
+    if (Object.values(data).some((value) => String(value).trim())) store.set(CONTACT_DRAFT_KEY, data);
+    else store.remove(CONTACT_DRAFT_KEY);
+  }, 600);
+}
+function restoreContactDraft() {
+  const form = $('[data-contact-form]');
+  const draft = store.get(CONTACT_DRAFT_KEY, null);
+  if (!form || !draft) return;
+  for (const [name, value] of Object.entries(draft)) {
+    const control = form.elements[name];
+    if (control && !control.value && typeof value === 'string') control.value = value;
+  }
+}
+
 // ---------- Поява секцій під час прокручування ----------
 
 let revealObserver = null;
@@ -758,6 +783,7 @@ async function start() {
   applyCurrency();
   syncThemeButton();
   initReveal();
+  restoreContactDraft();
 
   const needsData = pageName === 'cart' || MODE === 'static';
   if (!needsData) return;
@@ -784,6 +810,7 @@ async function start() {
       updateCartBadge();
       syncThemeButton();
       initReveal();
+      restoreContactDraft();
     }
     applyCurrency();
   }
