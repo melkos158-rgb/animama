@@ -1,0 +1,942 @@
+// Адмінка Luna: вхід, навігація та екрани. Кожен екран відповідає одному шаблону сторінки:
+// список, форма, огляд, налаштування, деталі запису або вхідні повідомлення.
+import { esc, uid, clone, formatDate } from '../util.js';
+import { icon } from '../icons.js';
+import { logo } from '../brand.js';
+import { pick, formatMoney, CURRENCIES, LANG_NAMES } from '../i18n.js';
+import { store, IS_DEMO, DEMO_PASSWORD, $, $$, toast, confirmDialog, initTooltips, busy, mountForm, mountList, getPath, setPath } from './core.js';
+
+const app = $('#app');
+let state = null;
+let current = { form: null, list: null };
+let lastHash = '';
+let skipGuard = false;
+
+const uk = (value) => pick(value, 'uk');
+const blank = () => ({ uk: '', pl: '', en: '' });
+const base = () => state.db.settings.baseCurrency || 'PLN';
+const money = (amount, currency = base()) => formatMoney(amount, currency, 'uk');
+const date = (iso, time = true) => formatDate(iso, { time });
+const imgSrc = (path) => (!path ? '' : /^(data:|blob:|https?:)/i.test(path) ? path : `../${String(path).replace(/^\/+/, '')}`);
+const thumb = (path) => (path ? `<img class="table__thumb" src="${esc(imgSrc(path))}" alt="" loading="lazy">` : '<span class="table__thumb"></span>');
+
+const ORDER_STATUS = { new: 'Нове', processing: 'В обробці', shipped: 'Відправлено', done: 'Виконано', cancelled: 'Скасовано' };
+const COUNTRY = { pl: 'Польща', ua: 'Україна', other: 'Інша країна' };
+const PAYMENT = { cod: 'При отриманні', transfer: 'Переказ на рахунок' };
+
+async function saveDb(message = 'Зміни збережено') {
+  try {
+    const result = await store.saveDb(state.db, state.rev);
+    state.rev = result.rev ?? state.rev;
+    if (message) toast(message);
+  } catch (error) {
+    if (error.status === 409) {
+      toast('Дані змінили в іншій вкладці. Оновіть сторінку, щоб продовжити.', { type: 'error', action: 'Оновити сторінку', onAction: () => location.reload(), timeout: 15000 });
+    } else if (error.status === 401) {
+      toast('Сесія завершилась. Увійдіть ще раз.', { type: 'error' });
+      showLogin();
+    } else {
+      toast('Не вдалося зберегти зміни. Перевірте з’єднання і спробуйте ще раз.', { type: 'error' });
+    }
+    error.handled = true;
+    throw error;
+  }
+}
+
+// ---------- Вхід ----------
+
+function showLogin() {
+  state = null;
+  app.className = '';
+  app.innerHTML = `<main class="auth" id="main">
+    <form class="auth__card" novalidate data-login>
+      ${logo({ cls: 'auth__logo' })}
+      <h1 class="auth__title">Вхід до адмінки</h1>
+      ${IS_DEMO ? `<p class="banner banner--warn">Це демо-версія. Пароль для входу: <strong>${DEMO_PASSWORD}</strong>. Зміни зберігаються лише у вашому браузері.</p>` : ''}
+      <div class="field" data-field="password">
+        <label for="login-password">Пароль</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" aria-describedby="login-error">
+        <p class="field__error" id="login-error" role="alert" hidden></p>
+      </div>
+      <button type="submit" class="btn btn--primary" data-submit><span>Увійти</span></button>
+      <a class="btn btn--text" href="../">Повернутись на сайт</a>
+    </form>
+  </main>`;
+  const form = $('[data-login]');
+  const input = $('#login-password');
+  const error = $('#login-error');
+  const setError = (message) => {
+    error.textContent = message;
+    error.hidden = !message;
+    $('.field', form).classList.toggle('is-invalid', Boolean(message));
+  };
+  input.addEventListener('input', () => setError(''));
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!input.value) {
+      setError('Введіть пароль');
+      input.focus();
+      return;
+    }
+    const done = busy($('[data-submit]', form), 'Входимо…');
+    try {
+      await store.login(input.value);
+      done();
+      await start();
+    } catch (failure) {
+      done();
+      setError(failure.status === 429 ? 'Забагато спроб. Зачекайте кілька хвилин і спробуйте знову.' : failure.status === 401 ? 'Пароль не підходить. Перевірте розкладку й спробуйте ще раз.' : 'Не вдалося увійти. Перевірте з’єднання і спробуйте ще раз.');
+      input.focus();
+      input.select();
+    }
+  });
+  input.focus();
+}
+
+// ---------- Каркас ----------
+
+const NAV = [
+  ['/', 'dashboard', 'Огляд'],
+  ['/orders', 'receipt', 'Замовлення', () => state.orders.filter((item) => item.status === 'new').length],
+  ['/products', 'package', 'Товари'],
+  ['/categories', 'folder', 'Категорії'],
+  ['/articles', 'file-text', 'Статті'],
+  ['/messages', 'inbox', 'Повідомлення', () => state.messages.filter((item) => !item.read).length],
+  ['/site/home', 'monitor', 'Сайт'],
+  ['/assistant', 'sparkles', 'ШІ-консультант'],
+];
+
+function navHtml(path) {
+  const section = `/${path.split('/')[1] || ''}`;
+  return NAV.map(([href, iconName, label, counter]) => {
+    const active = (href === '/' ? path === '/' : section === `/${href.split('/')[1]}`) ? ' aria-current="page"' : '';
+    const count = counter ? counter() : 0;
+    return `<li><a href="#${href}"${active}>${icon(iconName, { size: 20 })}<span>${esc(label)}</span>${count ? `<span class="side__count" aria-label="нових: ${count}">${count}</span>` : ''}</a></li>`;
+  }).join('');
+}
+
+function sideHtml(path) {
+  return `<a class="side__logo" href="#/">${logo({ label: 'Luna' })}<span>адмінка</span></a>
+    <nav aria-label="Розділи адмінки"><ul class="side__nav">${navHtml(path)}</ul></nav>
+    <div class="side__foot">
+      <a class="btn btn--text" href="../" target="_blank" rel="noopener">${icon('external', { size: 18 })}<span>Відкрити сайт</span></a>
+      <button type="button" class="btn btn--text" data-logout>${icon('log-out', { size: 18 })}<span>Вийти</span></button>
+    </div>`;
+}
+
+function renderLayout(path) {
+  app.className = 'app';
+  app.innerHTML = `<aside class="side" data-side>${sideHtml(path)}</aside>
+    <div class="main-col">
+      <header class="topbar"><button type="button" class="icon-btn" data-drawer aria-label="Відкрити меню" data-tip="Відкрити меню">${icon('menu')}</button><span class="topbar__title">Luna · адмінка</span></header>
+      ${IS_DEMO ? `<div class="demo-note"><span>Демо-режим: зміни зберігаються лише в цьому браузері. Після підключення сервера вони зберігатимуться для всіх.</span><button type="button" class="btn btn--outline" data-reset-demo>Скинути демо-дані</button></div>` : ''}
+      <main class="page" id="main" tabindex="-1"></main>
+    </div>
+    <dialog class="drawer" data-drawer-dialog aria-label="Розділи адмінки"><div class="drawer__inner" data-drawer-body></div></dialog>`;
+}
+
+function refreshNav(path) {
+  const side = $('[data-side]');
+  if (side) side.innerHTML = sideHtml(path);
+}
+
+function head(title, lead, actions = '', back = null) {
+  return `${back ? `<a class="back" href="#${back.href}">${icon('arrow-left', { size: 18 })}<span>${esc(back.label)}</span></a>` : ''}
+    <div class="page__head"><div><h1 class="page__title">${esc(title)}</h1>${lead ? `<p class="page__lead">${esc(lead)}</p>` : ''}</div>${actions ? `<div class="page__actions">${actions}</div>` : ''}</div>`;
+}
+
+function setMain(html, { narrow = false } = {}) {
+  const main = $('#main');
+  main.className = `page${narrow ? ' page--form' : ''}`;
+  main.innerHTML = html;
+  return main;
+}
+
+const go = (hash) => {
+  location.hash = hash;
+};
+
+// ---------- Огляд (шаблон: огляд) ----------
+
+function viewDashboard() {
+  const newOrders = state.orders.filter((item) => item.status === 'new').length;
+  const unread = state.messages.filter((item) => !item.read).length;
+  const recent = state.orders.slice(0, 5);
+  setMain(`${head('Огляд', 'Коротко про те, що відбувається в магазині.')}
+    <div class="kpis">
+      <a class="kpi" href="#/orders"><span class="kpi__value">${newOrders}</span><span class="kpi__label">Нові замовлення</span></a>
+      <a class="kpi" href="#/messages"><span class="kpi__value">${unread}</span><span class="kpi__label">Непрочитані повідомлення</span></a>
+      <a class="kpi" href="#/products"><span class="kpi__value">${state.db.products.length}</span><span class="kpi__label">Товари в каталозі</span></a>
+      <a class="kpi" href="#/articles"><span class="kpi__value">${(state.db.articles || []).length}</span><span class="kpi__label">Статті</span></a>
+    </div>
+    <h2 class="block-title">Останні замовлення</h2>
+    <div class="frame">${
+      recent.length
+        ? `<div class="frame__scroll"><table class="table"><thead><tr><th scope="col">Номер</th><th scope="col">Дата</th><th scope="col">Клієнт</th><th scope="col" class="num">Сума</th><th scope="col">Статус</th></tr></thead><tbody>${recent
+            .map((order) => `<tr><td><a href="#/orders/${esc(order.id)}">${esc(order.number)}</a></td><td>${esc(date(order.createdAt))}</td><td>${esc(order.customer?.name || '')}</td><td class="num">${esc(money(order.total, order.currency))}</td><td><span class="status status--${esc(order.status)}">${esc(ORDER_STATUS[order.status] || order.status)}</span></td></tr>`)
+            .join('')}</tbody></table></div>`
+        : `<div class="empty"><h3 class="empty__title">Замовлень поки немає</h3><p>Коли покупець оформить замовлення на сайті, воно з’явиться тут і в розділі «Замовлення».</p><a class="btn btn--outline" href="../" target="_blank" rel="noopener">Відкрити сайт</a></div>`
+    }</div>`);
+}
+
+// ---------- Товари (шаблон: список і форма) ----------
+
+function moveItem(list, id, dir) {
+  const from = list.findIndex((item) => item.id === id);
+  const to = from + dir;
+  if (from < 0 || to < 0 || to >= list.length) return false;
+  list.splice(to, 0, list.splice(from, 1)[0]);
+  return true;
+}
+
+function moveButtons(id, index, total) {
+  return `<span class="row-actions">
+    <button type="button" class="icon-btn" data-move="-1" data-id="${esc(id)}" aria-label="Перемістити вище" data-tip="Перемістити вище"${index === 0 ? ' aria-disabled="true"' : ''}>${icon('arrow-up', { size: 18 })}</button>
+    <button type="button" class="icon-btn" data-move="1" data-id="${esc(id)}" aria-label="Перемістити нижче" data-tip="Перемістити нижче"${index === total - 1 ? ' aria-disabled="true"' : ''}>${icon('arrow-down', { size: 18 })}</button>
+  </span>`;
+}
+
+function viewProducts() {
+  const main = setMain(`${head('Товари', 'Усі товари каталогу в тому порядку, в якому їх бачить покупець.', `<a class="btn btn--primary" href="#/products/new">${icon('plus', { size: 18 })}<span>Додати товар</span></a>`)}<div data-list></div>`);
+  const categoryName = (id) => uk(state.db.categories.find((item) => item.id === id)?.name) || 'Без категорії';
+  const badge = { hit: 'Хіт', new: 'Новинка', sale: 'Знижка' };
+  current.list = mountList($('[data-list]', main), {
+    key: 'products',
+    searchLabel: 'Пошук товарів',
+    rows: () => state.db.products,
+    text: (row) => `${row.name} ${row.sku || ''} ${uk(row.short)}`,
+    filters: [
+      { key: 'category', label: 'Категорія', options: state.db.categories.map((item) => ({ value: item.id, label: uk(item.name) })), match: (row, value) => row.categoryId === value },
+      { key: 'stock', label: 'Наявність', options: [{ value: 'in', label: 'Є в наявності' }, { value: 'out', label: 'Немає в наявності' }], match: (row, value) => (value === 'in') === Boolean(row.inStock) },
+    ],
+    columns: [
+      { label: 'Фото', cls: 'tight', render: (row) => thumb(row.image) },
+      { label: 'Назва', render: (row) => `<a href="#/products/${esc(row.id)}">${esc(row.name)}</a><span class="table__sub">${esc(uk(row.pack))}</span>` },
+      { label: 'Категорія', render: (row) => esc(categoryName(row.categoryId)) },
+      { label: 'Ціна', cls: 'num', render: (row) => esc(money(row.price)) },
+      { label: 'Наявність', render: (row) => `<span class="status status--${row.inStock ? 'in' : 'out'}">${row.inStock ? 'Є' : 'Немає'}</span>` },
+      { label: 'Позначка', render: (row) => esc(badge[row.badges?.[0]] || '') },
+      { label: '', cls: 'tight', render: (row) => moveButtons(row.id, state.db.products.indexOf(row), state.db.products.length) },
+    ],
+    empty: { title: 'Товарів ще немає', text: 'Додайте перший товар, і він одразу з’явиться в каталозі на сайті.', action: '<a class="btn btn--primary" href="#/products/new">Додати товар</a>' },
+    async onAction(button, { refresh }) {
+      if (!button.dataset.move) return;
+      if (moveItem(state.db.products, button.dataset.id, Number(button.dataset.move))) {
+        refresh();
+        await saveDb('').catch(() => {});
+      }
+    },
+  });
+}
+
+const TEXT_HINT = 'Порожній рядок розділяє абзаци. Рядки, що починаються з «- », стають списком.';
+
+function uniqueSlug(list, id) {
+  return (value) => (list.some((item) => item.slug === value && item.id !== id) ? 'Така адреса вже зайнята. Змініть її, наприклад додайте цифру.' : '');
+}
+
+function viewProductForm(id) {
+  const isNew = id === 'new';
+  const existing = state.db.products.find((item) => item.id === id);
+  if (!isNew && !existing) return viewMissing('Товар не знайдено', '/products', 'Усі товари');
+  const value = existing || {
+    id: `p-${uid('').slice(1)}`, slug: '', name: '', categoryId: state.db.categories[0]?.id || '', price: 0, oldPrice: 0, prices: {}, sku: '',
+    pack: blank(), short: blank(), description: blank(), composition: blank(), usage: blank(), warnings: blank(), badges: [], inStock: true, featured: false, image: '', video: '',
+  };
+  const cur = base();
+  const main = setMain(`${head(isNew ? 'Новий товар' : existing.name, isNew ? 'Заповніть назву, ціну й фото. Решту можна додати пізніше.' : 'Зміни з’являться на сайті одразу після збереження.', '', { href: '/products', label: 'Усі товари' })}<div data-form-host></div>`, { narrow: true });
+  current.form = mountForm($('[data-form-host]', main), {
+    id: `product:${id}`,
+    title: isNew ? 'Новий товар' : existing.name,
+    isNew,
+    value,
+    fields: [
+      { group: 'Основне' },
+      { key: 'name', label: 'Назва', type: 'text', required: true },
+      { key: 'slug', label: 'Адреса сторінки', type: 'slug', from: 'name', required: true, hint: 'Латинські літери, цифри й дефіси. Наприклад: coral-boswellia', validate: uniqueSlug(state.db.products, value.id) },
+      { key: 'categoryId', label: 'Категорія', type: 'select', half: true, options: state.db.categories.map((item) => ({ value: item.id, label: uk(item.name) })) },
+      { key: 'pack', label: 'Фасування', type: 'text', i18n: true, half: true, placeholder: '90 капсул' },
+      { key: 'short', label: 'Короткий опис', type: 'textarea', rows: 2, i18n: true, hint: 'Один рядок для картки товару.' },
+      { group: 'Ціна', hint: `Основна ціна вказується у ${cur}. Ціни в інших валютах рахуються за курсом із розділу «Сайт», якщо не вказати їх окремо.` },
+      { key: 'price', label: `Ціна, ${cur}`, type: 'number', required: true, half: true, step: '0.01', blankZero: true, requiredMessage: 'Вкажіть ціну товару' },
+      { key: 'oldPrice', label: `Стара ціна, ${cur}`, type: 'number', optional: true, half: true, step: '0.01', blankZero: true, hint: 'Якщо більша за ціну, на сайті буде перекреслена.' },
+      ...CURRENCIES.filter((code) => code !== cur).map((code) => ({ key: `prices.${code}`, label: `Ціна, ${code}`, type: 'number', optional: true, half: true, step: '0.01', blankZero: true, hint: 'Порожнє поле рахується за курсом.' })),
+      { group: 'Фото й відео' },
+      { key: 'image', label: 'Фото товару', type: 'image' },
+      { key: 'video', label: 'Відео', type: 'video', optional: true, hint: 'Посилання на YouTube або файл MP4/WebM.' },
+      { group: 'Опис', hint: TEXT_HINT },
+      { key: 'description', label: 'Опис', type: 'textarea', rows: 6, i18n: true },
+      { key: 'composition', label: 'Склад', type: 'textarea', rows: 4, i18n: true },
+      { key: 'usage', label: 'Як приймати', type: 'textarea', rows: 3, i18n: true },
+      { key: 'warnings', label: 'Застереження', type: 'textarea', rows: 3, i18n: true },
+      { group: 'Показ на сайті' },
+      { key: 'inStock', label: 'Є в наявності', type: 'toggle' },
+      { key: 'featured', label: 'Показувати на головній', type: 'toggle' },
+      { key: 'badges', label: 'Позначка на фото', type: 'badge', half: true },
+      { key: 'sku', label: 'Артикул', type: 'text', optional: true, half: true },
+    ],
+    async onSubmit(draft) {
+      for (const code of Object.keys(draft.prices || {})) if (!Number(draft.prices[code])) delete draft.prices[code];
+      if (isNew) state.db.products.push(draft);
+      else state.db.products.splice(state.db.products.indexOf(existing), 1, draft);
+      await saveDb('Товар збережено');
+      go('#/products');
+    },
+    onCancel: () => go('#/products'),
+    danger: isNew ? null : {
+      label: 'Видалити товар',
+      text: 'Товар зникне з каталогу й зі сторінок сайту.',
+      title: `Видалити товар «${existing.name}»?`,
+      body: 'Сторінка товару перестане відкриватись. Цю дію не можна скасувати.',
+      confirm: 'Видалити товар',
+      async onDelete() {
+        state.db.products = state.db.products.filter((item) => item.id !== existing.id);
+        await saveDb('Товар видалено');
+        go('#/products');
+      },
+    },
+  });
+}
+
+// ---------- Категорії ----------
+
+function viewCategories() {
+  const main = setMain(`${head('Категорії', 'Розділи каталогу. На головній вони показані блоком «З чого почати».', `<a class="btn btn--primary" href="#/categories/new">${icon('plus', { size: 18 })}<span>Додати категорію</span></a>`)}<div data-list></div>`);
+  current.list = mountList($('[data-list]', main), {
+    key: 'categories',
+    searchLabel: 'Пошук категорій',
+    rows: () => state.db.categories,
+    text: (row) => `${uk(row.name)} ${row.slug}`,
+    columns: [
+      { label: 'Фото', cls: 'tight', render: (row) => thumb(row.image) },
+      { label: 'Назва', render: (row) => `<a href="#/categories/${esc(row.id)}">${esc(uk(row.name))}</a>` },
+      { label: 'Товарів', cls: 'num', render: (row) => String(state.db.products.filter((item) => item.categoryId === row.id).length) },
+      { label: '', cls: 'tight', render: (row) => moveButtons(row.id, state.db.categories.indexOf(row), state.db.categories.length) },
+    ],
+    empty: { title: 'Категорій ще немає', text: 'Додайте категорію, щоб покупцям було легше знайти потрібне.', action: '<a class="btn btn--primary" href="#/categories/new">Додати категорію</a>' },
+    async onAction(button, { refresh }) {
+      if (button.dataset.move && moveItem(state.db.categories, button.dataset.id, Number(button.dataset.move))) {
+        refresh();
+        await saveDb('').catch(() => {});
+      }
+    },
+  });
+}
+
+function viewCategoryForm(id) {
+  const isNew = id === 'new';
+  const existing = state.db.categories.find((item) => item.id === id);
+  if (!isNew && !existing) return viewMissing('Категорію не знайдено', '/categories', 'Усі категорії');
+  const value = existing || { id: `c-${uid('').slice(1)}`, slug: '', name: blank(), description: blank(), note: blank(), image: '' };
+  const count = existing ? state.db.products.filter((item) => item.categoryId === existing.id).length : 0;
+  const main = setMain(`${head(isNew ? 'Нова категорія' : uk(existing.name), '', '', { href: '/categories', label: 'Усі категорії' })}<div data-form-host></div>`, { narrow: true });
+  current.form = mountForm($('[data-form-host]', main), {
+    id: `category:${id}`,
+    title: isNew ? 'Нова категорія' : uk(existing.name),
+    isNew,
+    value,
+    fields: [
+      { group: 'Категорія' },
+      { key: 'name', label: 'Назва', type: 'text', i18n: true, required: true },
+      { key: 'slug', label: 'Адреса в каталозі', type: 'slug', from: 'name.uk', required: true, hint: 'Латинські літери, цифри й дефіси. Наприклад: joints', validate: uniqueSlug(state.db.categories, value.id) },
+      { key: 'description', label: 'Опис', type: 'textarea', rows: 3, i18n: true, hint: 'Показується на головній і над списком товарів.' },
+      { key: 'note', label: 'Примітка на сторінці товару', type: 'textarea', rows: 2, i18n: true, optional: true, hint: 'Наприклад, застереження для дієтичних добавок.' },
+      { key: 'image', label: 'Фото', type: 'image' },
+    ],
+    async onSubmit(draft) {
+      if (isNew) state.db.categories.push(draft);
+      else state.db.categories.splice(state.db.categories.indexOf(existing), 1, draft);
+      await saveDb('Категорію збережено');
+      go('#/categories');
+    },
+    onCancel: () => go('#/categories'),
+    danger: isNew ? null : {
+      label: 'Видалити категорію',
+      text: count ? `У категорії зараз товарів: ${count}. Вони залишаться в каталозі без категорії.` : 'У категорії немає товарів.',
+      title: `Видалити категорію «${uk(existing.name)}»?`,
+      body: count ? `Товари (${count}) залишаться в каталозі, але без категорії. Цю дію не можна скасувати.` : 'Цю дію не можна скасувати.',
+      confirm: 'Видалити категорію',
+      async onDelete() {
+        state.db.categories = state.db.categories.filter((item) => item.id !== existing.id);
+        await saveDb('Категорію видалено');
+        go('#/categories');
+      },
+    },
+  });
+}
+
+// ---------- Статті ----------
+
+function viewArticles() {
+  const main = setMain(`${head('Статті', 'Матеріали розділу «Знання». Нові статті показуються на головній.', `<a class="btn btn--primary" href="#/articles/new">${icon('plus', { size: 18 })}<span>Додати статтю</span></a>`)}<div data-list></div>`);
+  current.list = mountList($('[data-list]', main), {
+    key: 'articles',
+    searchLabel: 'Пошук статей',
+    rows: () => state.db.articles,
+    text: (row) => `${uk(row.title)} ${uk(row.excerpt)}`,
+    filters: [{ key: 'status', label: 'Статус', options: [{ value: 'on', label: 'Опубліковано' }, { value: 'off', label: 'Чернетка' }], match: (row, value) => (value === 'on') === (row.published !== false) }],
+    columns: [
+      { label: 'Обкладинка', cls: 'tight', render: (row) => thumb(row.cover) },
+      { label: 'Заголовок', render: (row) => `<a href="#/articles/${esc(row.id)}">${esc(uk(row.title))}</a>` },
+      { label: 'Дата', render: (row) => esc(date(row.date, false)) },
+      { label: 'Статус', render: (row) => `<span class="status status--${row.published !== false ? 'in' : 'out'}">${row.published !== false ? 'Опубліковано' : 'Чернетка'}</span>` },
+    ],
+    empty: { title: 'Статей ще немає', text: 'Статті допомагають покупцям розібратись у темі й довіряти магазину.', action: '<a class="btn btn--primary" href="#/articles/new">Додати статтю</a>' },
+  });
+}
+
+function viewArticleForm(id) {
+  const isNew = id === 'new';
+  const existing = state.db.articles.find((item) => item.id === id);
+  if (!isNew && !existing) return viewMissing('Статтю не знайдено', '/articles', 'Усі статті');
+  const value = existing || { id: `a-${uid('').slice(1)}`, slug: '', date: new Date().toISOString().slice(0, 10), published: true, cover: '', video: '', title: blank(), excerpt: blank(), body: blank() };
+  const main = setMain(`${head(isNew ? 'Нова стаття' : uk(existing.title), '', '', { href: '/articles', label: 'Усі статті' })}<div data-form-host></div>`, { narrow: true });
+  current.form = mountForm($('[data-form-host]', main), {
+    id: `article:${id}`,
+    title: isNew ? 'Нова стаття' : uk(existing.title),
+    isNew,
+    value,
+    fields: [
+      { group: 'Стаття' },
+      { key: 'title', label: 'Заголовок', type: 'text', i18n: true, required: true },
+      { key: 'slug', label: 'Адреса сторінки', type: 'slug', from: 'title.uk', required: true, hint: 'Латинські літери, цифри й дефіси.', validate: uniqueSlug(state.db.articles, value.id) },
+      { key: 'date', label: 'Дата', type: 'date', half: true },
+      { key: 'published', label: 'Опубліковано', type: 'toggle', half: true },
+      { key: 'excerpt', label: 'Короткий анонс', type: 'textarea', rows: 2, i18n: true },
+      { key: 'body', label: 'Текст', type: 'textarea', rows: 14, i18n: true, hint: TEXT_HINT },
+      { group: 'Обкладинка й відео' },
+      { key: 'cover', label: 'Обкладинка', type: 'image' },
+      { key: 'video', label: 'Відео', type: 'video', optional: true, hint: 'Посилання на YouTube або файл MP4/WebM.' },
+    ],
+    async onSubmit(draft) {
+      if (isNew) state.db.articles.unshift(draft);
+      else state.db.articles.splice(state.db.articles.indexOf(existing), 1, draft);
+      state.db.articles.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+      await saveDb('Статтю збережено');
+      go('#/articles');
+    },
+    onCancel: () => go('#/articles'),
+    danger: isNew ? null : {
+      label: 'Видалити статтю',
+      text: 'Стаття зникне з розділу «Знання».',
+      title: `Видалити статтю «${uk(existing.title)}»?`,
+      body: 'Сторінка статті перестане відкриватись. Цю дію не можна скасувати.',
+      confirm: 'Видалити статтю',
+      async onDelete() {
+        state.db.articles = state.db.articles.filter((item) => item.id !== existing.id);
+        await saveDb('Статтю видалено');
+        go('#/articles');
+      },
+    },
+  });
+}
+
+// ---------- Замовлення (шаблон: список і деталі запису) ----------
+
+function viewOrders() {
+  const main = setMain(`${head('Замовлення', 'Заявки з кошика. Спершу нові.')}<div data-list></div>`);
+  current.list = mountList($('[data-list]', main), {
+    key: 'orders',
+    searchLabel: 'Пошук замовлень',
+    rows: () => state.orders,
+    text: (row) => `${row.number} ${row.customer?.name || ''} ${row.customer?.phone || ''}`,
+    filters: [{ key: 'status', label: 'Статус', options: Object.entries(ORDER_STATUS).map(([value, label]) => ({ value, label })), match: (row, value) => row.status === value }],
+    columns: [
+      { label: 'Номер', render: (row) => `<a href="#/orders/${esc(row.id)}">${esc(row.number)}</a>` },
+      { label: 'Дата', render: (row) => esc(date(row.createdAt)) },
+      { label: 'Клієнт', render: (row) => `${esc(row.customer?.name || '')}<span class="table__sub">${esc(row.customer?.phone || '')}</span>` },
+      { label: 'Сума', cls: 'num', render: (row) => esc(money(row.total, row.currency)) },
+      { label: 'Статус', render: (row) => `<span class="status status--${esc(row.status)}">${esc(ORDER_STATUS[row.status] || row.status)}</span>` },
+    ],
+    empty: { title: 'Замовлень поки немає', text: 'Коли покупець оформить замовлення на сайті, воно з’явиться тут.', action: '<a class="btn btn--outline" href="../" target="_blank" rel="noopener">Відкрити сайт</a>' },
+  });
+}
+
+function viewOrder(id) {
+  const order = state.orders.find((item) => item.id === id);
+  if (!order) return viewMissing('Замовлення не знайдено', '/orders', 'Усі замовлення');
+  const fact = (label, value) => (value ? `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>` : '');
+  const main = setMain(`<a class="back" href="#/orders">${icon('arrow-left', { size: 18 })}<span>Усі замовлення</span></a>
+    <div class="page__head"><div><h1 class="page__title">Замовлення ${esc(order.number)}</h1>
+      <p class="detail__meta"><span class="status status--${esc(order.status)}" data-status-label>${esc(ORDER_STATUS[order.status] || order.status)}</span><span>${esc(date(order.createdAt))}</span><span>Мова сайту: ${esc(LANG_NAMES[order.lang] || '')}</span></p></div>
+      <div class="page__actions"><div class="field"><label for="order-status">Статус</label><select id="order-status" data-status>${Object.entries(ORDER_STATUS).map(([value, label]) => `<option value="${value}"${value === order.status ? ' selected' : ''}>${label}</option>`).join('')}</select></div></div>
+    </div>
+    <div class="detail">
+      <section><h2 class="block-title">Склад замовлення</h2><div class="frame"><div class="frame__scroll"><table class="table"><thead><tr><th scope="col">Товар</th><th scope="col" class="num">Кількість</th><th scope="col" class="num">Ціна</th><th scope="col" class="num">Сума</th></tr></thead><tbody>
+        ${order.items.map((item) => `<tr><td>${esc(item.name)}<span class="table__sub">${esc(item.pack || '')}</span></td><td class="num">${item.qty}</td><td class="num">${esc(money(item.price, order.currency))}</td><td class="num">${esc(money(item.price * item.qty, order.currency))}</td></tr>`).join('')}
+        <tr><td colspan="3"><strong>Разом</strong></td><td class="num"><strong>${esc(money(order.total, order.currency))}</strong></td></tr>
+      </tbody></table></div></div></section>
+      <section><h2 class="block-title">Клієнт і доставка</h2><div class="frame"><dl class="facts">
+        ${fact('Ім’я', order.customer?.name)}${fact('Телефон', order.customer?.phone)}${fact('Email', order.customer?.email)}
+        ${fact('Країна', COUNTRY[order.delivery?.country] || order.delivery?.country)}${fact('Місто', order.delivery?.city)}${fact('Адреса або відділення', order.delivery?.address)}
+        ${fact('Оплата', PAYMENT[order.payment] || order.payment)}${fact('Коментар', order.comment)}
+      </dl></div></section>
+      <section class="danger-zone"><h2 class="form__group-title">Видалити замовлення</h2><p>Замовлення зникне зі списку. Цю дію не можна скасувати.</p><button type="button" class="btn btn--danger-outline" data-delete>${icon('trash', { size: 18 })}<span>Видалити замовлення</span></button></section>
+    </div>`);
+  $('[data-status]', main).addEventListener('change', async (event) => {
+    const previous = order.status;
+    order.status = event.target.value;
+    try {
+      await store.updateOrder(order.id, { status: order.status });
+      const label = $('[data-status-label]', main);
+      label.className = `status status--${order.status}`;
+      label.textContent = ORDER_STATUS[order.status];
+      refreshNav('/orders');
+      toast(`Статус змінено на «${ORDER_STATUS[order.status]}»`);
+    } catch {
+      order.status = previous;
+      event.target.value = previous;
+      toast('Не вдалося змінити статус. Спробуйте ще раз.', { type: 'error' });
+    }
+  });
+  $('[data-delete]', main).addEventListener('click', async () => {
+    const ok = await confirmDialog({ title: `Видалити замовлення ${order.number}?`, body: `Замовлення клієнта ${order.customer?.name || ''} зникне зі списку. Цю дію не можна скасувати.`, confirm: 'Видалити замовлення' });
+    if (!ok) return;
+    try {
+      await store.deleteOrder(order.id);
+      state.orders = state.orders.filter((item) => item.id !== order.id);
+      toast('Замовлення видалено');
+      go('#/orders');
+    } catch {
+      toast('Не вдалося видалити замовлення. Спробуйте ще раз.', { type: 'error' });
+    }
+  });
+}
+
+// ---------- Повідомлення (шаблон: вхідні) ----------
+
+function viewMessages() {
+  let onlyUnread = false;
+  const main = setMain(`${head('Повідомлення', 'Звернення з форми на сторінці «Контакти».')}
+    <div class="tabs" role="tablist" aria-label="Які повідомлення показати"><button type="button" role="tab" aria-selected="true" data-tab="all">Усі</button><button type="button" role="tab" aria-selected="false" data-tab="unread">Непрочитані</button></div>
+    <div data-list></div>`);
+  const list = mountList($('[data-list]', main), {
+    key: 'messages',
+    searchLabel: 'Пошук повідомлень',
+    rows: () => (onlyUnread ? state.messages.filter((item) => !item.read) : state.messages),
+    text: (row) => `${row.name} ${row.contact} ${row.message}`,
+    renderRows: (rows) =>
+      `<ul class="inbox">${rows
+        .map(
+          (row) => `<li class="inbox__item${row.read ? '' : ' inbox__item--unread'}">
+          <div class="inbox__head"><span class="inbox__name">${row.read ? '' : '<span class="sr-only">Непрочитане. </span>'}${esc(row.name)} · ${esc(row.contact)}</span><span class="inbox__meta">${esc(date(row.createdAt))}</span></div>
+          <p class="inbox__text">${esc(row.message)}</p>
+          <div class="inbox__actions">
+            <button type="button" class="btn btn--outline" data-read="${esc(row.id)}">${row.read ? 'Позначити непрочитаним' : 'Позначити прочитаним'}</button>
+            <button type="button" class="btn btn--danger-outline" data-remove="${esc(row.id)}">Видалити повідомлення</button>
+          </div>
+        </li>`
+        )
+        .join('')}</ul>`,
+    empty: { title: 'Повідомлень поки немає', text: 'Коли відвідувач напише через форму на сторінці «Контакти», повідомлення з’явиться тут.', action: '<a class="btn btn--outline" href="../" target="_blank" rel="noopener">Відкрити сайт</a>' },
+    async onAction(button, { refresh }) {
+      const message = state.messages.find((item) => item.id === (button.dataset.read || button.dataset.remove));
+      if (!message) return;
+      try {
+        if (button.dataset.read) {
+          message.read = !message.read;
+          await store.updateMessage(message.id, { read: message.read });
+        } else {
+          const ok = await confirmDialog({ title: `Видалити повідомлення від ${message.name}?`, body: 'Цю дію не можна скасувати.', confirm: 'Видалити повідомлення' });
+          if (!ok) return;
+          await store.deleteMessage(message.id);
+          state.messages = state.messages.filter((item) => item.id !== message.id);
+          toast('Повідомлення видалено');
+        }
+        refresh();
+        refreshNav('/messages');
+      } catch {
+        toast('Не вдалося виконати дію. Спробуйте ще раз.', { type: 'error' });
+      }
+    },
+  });
+  current.list = list;
+  for (const tab of $$('[data-tab]', main)) {
+    tab.addEventListener('click', () => {
+      onlyUnread = tab.dataset.tab === 'unread';
+      for (const other of $$('[data-tab]', main)) other.setAttribute('aria-selected', String(other === tab));
+      list.refresh();
+    });
+  }
+}
+
+// ---------- Сайт (шаблон: налаштування) ----------
+
+const benefit = (label, itemLabel, addLabel, max) => ({
+  key: '', label, type: 'list', itemLabel, addLabel, max,
+  fields: [{ key: 'icon', label: 'Іконка', type: 'icon', half: true }, { key: 'label', label: 'Підпис', type: 'text', i18n: true, half: true }],
+  newItem: () => ({ icon: 'leaf', label: blank() }),
+});
+
+const SITE = {
+  home: {
+    label: 'Головна сторінка',
+    lead: 'Тексти й фото головної сторінки.',
+    roots: ['home'],
+    fields: [
+      { group: 'Перший екран' },
+      { key: 'home.hero.eyebrow', label: 'Рядок над заголовком', type: 'text', i18n: true },
+      { key: 'home.hero.title', label: 'Заголовок', type: 'text', i18n: true, required: true },
+      { key: 'home.hero.text', label: 'Текст', type: 'textarea', rows: 3, i18n: true },
+      { key: 'home.hero.cta', label: 'Головна кнопка', type: 'text', i18n: true, half: true },
+      { key: 'home.hero.cta2', label: 'Кнопка консультанта', type: 'text', i18n: true, half: true },
+      { key: 'home.hero.image', label: 'Фото в колі', type: 'image', hint: 'Найкраще квадратне фото, головне в центрі.' },
+      { key: 'home.hero.imageAlt', label: 'Опис фото для незрячих', type: 'text', i18n: true },
+      { ...benefit('Переваги під першим екраном', 'Перевага', 'Додати перевагу', 3), key: 'home.trust' },
+      { group: 'Заголовки блоків' },
+      { key: 'home.needsTitle', label: 'Блок категорій', type: 'text', i18n: true, half: true },
+      { key: 'home.featuredTitle', label: 'Блок товарів', type: 'text', i18n: true, half: true },
+      { key: 'home.articlesTitle', label: 'Блок статей', type: 'text', i18n: true, half: true },
+      { key: 'home.contactsTitle', label: 'Блок контактів', type: 'text', i18n: true, half: true },
+      { group: 'Як ми працюємо' },
+      { key: 'home.steps.title', label: 'Заголовок', type: 'text', i18n: true },
+      { key: 'home.steps.items', label: 'Кроки', type: 'list', itemLabel: 'Крок', addLabel: 'Додати крок', max: 4, fields: [{ key: 'title', label: 'Назва кроку', type: 'text', i18n: true }, { key: 'text', label: 'Пояснення', type: 'textarea', rows: 2, i18n: true }], newItem: () => ({ title: blank(), text: blank() }) },
+      { group: 'Відео', hint: 'Блок з’являється на головній, коли додано відео.' },
+      { key: 'home.video.title', label: 'Заголовок', type: 'text', i18n: true },
+      { key: 'home.video.text', label: 'Текст', type: 'textarea', rows: 2, i18n: true, optional: true },
+      { key: 'home.video.src', label: 'Відео', type: 'video', optional: true, hint: 'Посилання на YouTube або файл MP4/WebM.' },
+      { key: 'home.video.poster', label: 'Заставка відео', type: 'image' },
+      { group: 'Про магазин' },
+      { key: 'home.about.title', label: 'Заголовок', type: 'text', i18n: true },
+      { key: 'home.about.text', label: 'Текст', type: 'textarea', rows: 3, i18n: true },
+      { key: 'home.about.cta', label: 'Кнопка', type: 'text', i18n: true },
+      { ...benefit('Переваги', 'Перевага', 'Додати перевагу', 4), key: 'home.benefits' },
+    ],
+  },
+  about: {
+    label: 'Про нас',
+    lead: 'Сторінка «Про нас»: історія, експерт і соцмережі.',
+    roots: ['pages.about'],
+    fields: [
+      { group: 'Початок сторінки' },
+      { key: 'pages.about.title', label: 'Заголовок', type: 'text', i18n: true, required: true },
+      { key: 'pages.about.lead', label: 'Вступ', type: 'textarea', rows: 3, i18n: true },
+      { key: 'pages.about.image', label: 'Фото', type: 'image' },
+      { key: 'pages.about.imageAlt', label: 'Опис фото для незрячих', type: 'text', i18n: true },
+      { group: 'Блоки з текстом' },
+      { key: 'pages.about.blocks', label: 'Блоки', type: 'list', itemLabel: 'Блок', addLabel: 'Додати блок', max: 6, fields: [{ key: 'title', label: 'Заголовок', type: 'text', i18n: true }, { key: 'text', label: 'Текст', type: 'textarea', rows: 4, i18n: true }], newItem: () => ({ title: blank(), text: blank() }) },
+      { group: 'Експерт', hint: 'Блок з’являється на сторінці, коли вказано ім’я. Пишіть лише справжні дані й регалії.' },
+      { key: 'pages.about.expert.name', label: 'Ім’я та прізвище', type: 'text', optional: true },
+      { key: 'pages.about.expert.role', label: 'Спеціалізація', type: 'text', i18n: true, optional: true },
+      { key: 'pages.about.expert.bio', label: 'Про експерта', type: 'textarea', rows: 4, i18n: true, optional: true },
+      { key: 'pages.about.expert.photo', label: 'Фото експерта', type: 'image' },
+      { group: 'Соцмережі та заклик' },
+      { key: 'pages.about.socialTitle', label: 'Заголовок блоку соцмереж', type: 'text', i18n: true, hint: 'Самі посилання редагуються в розділі «Соцмережі».' },
+      { key: 'pages.about.ctaTitle', label: 'Заклик унизу сторінки', type: 'text', i18n: true, half: true },
+      { key: 'pages.about.ctaButton', label: 'Кнопка', type: 'text', i18n: true, half: true },
+    ],
+  },
+  info: {
+    label: 'Доставка й оплата',
+    lead: 'Умови доставки, оплати, повернення та відповіді на питання.',
+    roots: ['pages.info'],
+    fields: [
+      { group: 'Початок сторінки' },
+      { key: 'pages.info.title', label: 'Заголовок', type: 'text', i18n: true, required: true },
+      { key: 'pages.info.lead', label: 'Вступ', type: 'textarea', rows: 2, i18n: true },
+      { group: 'Розділи', hint: TEXT_HINT },
+      { key: 'pages.info.sections', label: 'Розділи сторінки', type: 'list', itemLabel: 'Розділ', addLabel: 'Додати розділ', max: 8, fields: [{ key: 'title', label: 'Заголовок', type: 'text', i18n: true }, { key: 'body', label: 'Текст', type: 'textarea', rows: 5, i18n: true }], newItem: () => ({ id: `s-${uid('').slice(1)}`, title: blank(), body: blank() }) },
+      { group: 'Питання й відповіді' },
+      { key: 'pages.info.faqTitle', label: 'Заголовок', type: 'text', i18n: true },
+      { key: 'pages.info.faq', label: 'Питання', type: 'list', itemLabel: 'Питання', addLabel: 'Додати питання', max: 20, fields: [{ key: 'q', label: 'Питання', type: 'text', i18n: true }, { key: 'a', label: 'Відповідь', type: 'textarea', rows: 3, i18n: true }], newItem: () => ({ q: blank(), a: blank() }) },
+    ],
+  },
+  contacts: {
+    label: 'Контакти',
+    lead: 'Телефон, месенджери й тексти сторінки «Контакти».',
+    roots: ['settings.contacts', 'pages.contacts'],
+    fields: [
+      { group: 'Як з вами зв’язатись' },
+      { key: 'settings.contacts.phone', label: 'Телефон', type: 'text', half: true, placeholder: '+48 600 100 200' },
+      { key: 'settings.contacts.email', label: 'Email', type: 'text', half: true, placeholder: 'name@example.com' },
+      { key: 'settings.contacts.telegram', label: 'Telegram', type: 'text', half: true, optional: true, placeholder: '@username' },
+      { key: 'settings.contacts.viber', label: 'Viber', type: 'text', half: true, optional: true, placeholder: '+48 600 100 200' },
+      { key: 'settings.contacts.whatsapp', label: 'WhatsApp', type: 'text', half: true, optional: true, placeholder: '+48 600 100 200' },
+      { key: 'settings.contacts.hours', label: 'Графік роботи', type: 'text', i18n: true, half: true },
+      { key: 'settings.contacts.address', label: 'Адреса або регіон доставки', type: 'text', i18n: true },
+      { group: 'Сторінка «Контакти»' },
+      { key: 'pages.contacts.title', label: 'Заголовок', type: 'text', i18n: true, required: true },
+      { key: 'pages.contacts.lead', label: 'Вступ', type: 'textarea', rows: 2, i18n: true },
+      { key: 'pages.contacts.formTitle', label: 'Заголовок форми', type: 'text', i18n: true },
+    ],
+  },
+  social: {
+    label: 'Соцмережі',
+    lead: 'Посилання показуються на сторінках «Про нас», «Контакти», на головній і в підвалі. Порожнє поле приховує кнопку.',
+    roots: ['settings.social'],
+    fields: [
+      { group: 'Посилання' },
+      { key: 'settings.social.instagram', label: 'Instagram', type: 'text', optional: true, placeholder: 'https://www.instagram.com/…' },
+      { key: 'settings.social.facebook', label: 'Facebook', type: 'text', optional: true, placeholder: 'https://www.facebook.com/…' },
+      { key: 'settings.social.tiktok', label: 'TikTok', type: 'text', optional: true, placeholder: 'https://www.tiktok.com/@…' },
+      { key: 'settings.social.youtube', label: 'YouTube', type: 'text', optional: true, placeholder: 'https://www.youtube.com/@…' },
+    ],
+  },
+  shop: {
+    label: 'Магазин і валюти',
+    lead: 'Назва, тема оформлення, курси валют і поріг безкоштовної доставки.',
+    roots: ['settings.siteName', 'settings.defaultTheme', 'settings.rates', 'settings.currencyByLanguage', 'settings.freeDeliveryFrom'],
+    fields: [
+      { group: 'Магазин' },
+      { key: 'settings.siteName', label: 'Назва магазину', type: 'text', required: true, half: true },
+      { key: 'settings.defaultTheme', label: 'Тема для нових відвідувачів', type: 'select', half: true, options: [{ value: 'light', label: 'Денна (біло-блакитна)' }, { value: 'dark', label: 'Нічна (темна)' }] },
+      { key: 'settings.freeDeliveryFrom', label: 'Безкоштовна доставка від, PLN', type: 'number', optional: true, half: true, blankZero: true, hint: 'Порожнє поле вимикає підказку про безкоштовну доставку.' },
+      { group: 'Курси валют', hint: 'Ціни товарів задаються в злотих (PLN). Тут вкажіть, скільки гривень і доларів дорівнює 1 злотому. Оновлюйте курс, коли він помітно зміниться.' },
+      { key: 'settings.rates.UAH', label: 'Гривень за 1 PLN', type: 'number', required: true, half: true, step: '0.01', requiredMessage: 'Вкажіть курс гривні' },
+      { key: 'settings.rates.USD', label: 'Доларів за 1 PLN', type: 'number', required: true, half: true, step: '0.001', requiredMessage: 'Вкажіть курс долара' },
+      { group: 'Валюта за мовою', hint: 'Яку валюту бачить відвідувач, поки не вибере іншу сам.' },
+      ...['uk', 'pl', 'en'].map((code) => ({ key: `settings.currencyByLanguage.${code}`, label: LANG_NAMES[code], type: 'select', half: true, options: CURRENCIES.map((value) => ({ value, label: value })) })),
+    ],
+  },
+  seo: {
+    label: 'SEO і підписи',
+    lead: 'Як сайт виглядає в пошуку, а також службові підписи.',
+    roots: ['settings.seo', 'settings.disclaimer', 'settings.brandNote', 'settings.photoNote'],
+    fields: [
+      { group: 'Пошукові системи' },
+      { key: 'settings.seo.title', label: 'Заголовок головної сторінки', type: 'text', i18n: true, hint: 'До 60 символів.' },
+      { key: 'settings.seo.description', label: 'Опис сайту', type: 'textarea', rows: 3, i18n: true, hint: 'До 160 символів.' },
+      { group: 'Службові підписи' },
+      { key: 'settings.disclaimer', label: 'Застереження про добавки (підвал і статті)', type: 'textarea', rows: 2, i18n: true },
+      { key: 'settings.brandNote', label: 'Примітка про торговельні марки (підвал)', type: 'textarea', rows: 2, i18n: true },
+      { key: 'settings.photoNote', label: 'Підпис під фото товару', type: 'text', i18n: true, optional: true },
+    ],
+  },
+  backup: { label: 'Резервна копія', lead: 'Збережіть копію даних на комп’ютер або відновіть сайт із копії.' },
+};
+
+function viewSite(section) {
+  const config = SITE[section];
+  if (!config) return viewMissing('Розділ не знайдено', '/site/home', 'Налаштування сайту');
+  const nav = Object.entries(SITE)
+    .map(([key, item]) => `<li><a href="#/site/${key}"${key === section ? ' aria-current="page"' : ''}>${esc(item.label)}</a></li>`)
+    .join('');
+  const main = setMain(`${head('Сайт', 'Тексти, контакти й налаштування вітрини.')}
+    <div class="settings">
+      <nav aria-label="Розділи налаштувань"><ul class="settings__nav">${nav}</ul>
+        <div class="settings__select field"><label for="site-section">Розділ</label><select id="site-section" data-section>${Object.entries(SITE).map(([key, item]) => `<option value="${key}"${key === section ? ' selected' : ''}>${esc(item.label)}</option>`).join('')}</select></div>
+      </nav>
+      <div class="settings__body"><h2 class="block-title">${esc(config.label)}</h2><p class="page__lead">${esc(config.lead)}</p><div data-form-host style="margin-top:16px"></div></div>
+    </div>`);
+  $('[data-section]', main).addEventListener('change', (event) => go(`#/site/${event.target.value}`));
+  const host = $('[data-form-host]', main);
+  if (section === 'backup') return renderBackup(host);
+  const value = {};
+  for (const root of config.roots) setPath(value, root, clone(getPath(state.db, root) ?? ''));
+  current.form = mountForm(host, {
+    id: `site:${section}`,
+    title: config.label,
+    value,
+    fields: config.fields,
+    async onSubmit(draft) {
+      for (const root of config.roots) setPath(state.db, root, getPath(draft, root));
+      await saveDb();
+      viewSite(section);
+    },
+    onCancel: () => viewSite(section),
+  });
+}
+
+function renderBackup(host) {
+  host.innerHTML = `<div class="form">
+    <section class="form__group"><h3 class="form__group-title">Завантажити копію</h3><p class="form__group-hint">Файл містить товари, тексти, замовлення й повідомлення.</p><div><button type="button" class="btn btn--primary" data-export>${icon('download', { size: 18 })}<span>Завантажити копію даних</span></button></div></section>
+    <section class="form__group"><h3 class="form__group-title">Відновити з копії</h3><p class="form__group-hint">Товари й тексти сайту заміняться даними з файлу. Замовлення й повідомлення не зміняться.</p><div><button type="button" class="btn btn--outline" data-import>${icon('upload', { size: 18 })}<span>Вибрати файл копії</span></button></div></section>
+  </div>`;
+  $('[data-export]', host).addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify({ db: state.db, orders: state.orders, messages: state.messages, exportedAt: new Date().toISOString() }, null, 2)], { type: 'application/json' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `luna-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+    toast('Копію даних завантажено');
+  });
+  $('[data-import]', host).addEventListener('click', () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'application/json,.json';
+    input.addEventListener('change', async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      let data = null;
+      try {
+        data = JSON.parse(await file.text());
+      } catch {
+        data = null;
+      }
+      const db = data?.db || data;
+      if (!db?.settings || !Array.isArray(db?.products) || !Array.isArray(db?.categories)) {
+        toast('Це не схоже на копію даних Luna. Виберіть файл, завантажений із цього розділу.', { type: 'error', timeout: 8000 });
+        return;
+      }
+      const ok = await confirmDialog({ title: `Відновити сайт із файлу «${file.name}»?`, body: `Поточні товари (${state.db.products.length}) й тексти заміняться даними з копії (товарів: ${db.products.length}). Цю дію не можна скасувати.`, confirm: 'Відновити з копії' });
+      if (!ok) return;
+      const previous = state.db;
+      state.db = { ...db, articles: db.articles || [] };
+      try {
+        await saveDb('Дані відновлено з копії');
+      } catch {
+        state.db = previous;
+      }
+    });
+    input.click();
+  });
+}
+
+// ---------- ШІ-консультант ----------
+
+function viewAssistant() {
+  const a = state.assistant || {};
+  const status = IS_DEMO
+    ? '<p class="banner banner--warn">Консультант відповідає лише на сайті, підключеному до сервера. У демо-версії можна налаштувати привітання й підказки, а ключ і модель збережуться після підключення сервера.</p>'
+    : a.hasKey && a.model
+      ? `<p class="banner">Ключ API ${a.envKey ? 'задано змінною AI_API_KEY на сервері' : 'збережено'}. Консультант ${state.db.assistant?.enabled ? 'працює на сайті' : 'вимкнений перемикачем нижче'}.</p>`
+      : '<p class="banner banner--warn">Щоб консультант почав відповідати, додайте ключ API і назву моделі нижче.</p>';
+  const main = setMain(`${head('ШІ-консультант', 'Чат на сайті, який відповідає на питання про товари, доставку й оплату.')}${status}<div data-form-host style="margin-top:16px"></div>`, { narrow: true });
+  current.form = mountForm($('[data-form-host]', main), {
+    id: 'assistant',
+    title: 'ШІ-консультант',
+    value: { public: clone(state.db.assistant || { enabled: false, greeting: blank(), suggestions: [] }), private: { provider: a.provider || 'anthropic', model: a.model || '', baseUrl: a.baseUrl || '', systemPrompt: a.systemPrompt || '', dailyLimit: a.dailyLimit || 300, apiKey: '' } },
+    fields: [
+      { group: 'Чат на сайті' },
+      { key: 'public.enabled', label: 'Показувати чат на сайті', type: 'toggle' },
+      { key: 'public.greeting', label: 'Привітання', type: 'textarea', rows: 3, i18n: true },
+      { key: 'public.suggestions', label: 'Готові запитання', type: 'list', itemLabel: 'Запитання', addLabel: 'Додати запитання', max: 4, hint: 'Кнопки під привітанням, щоб відвідувачу було легше почати.', fields: [{ key: 'uk', label: 'Українською', type: 'text' }, { key: 'pl', label: 'Польською', type: 'text', half: true }, { key: 'en', label: 'Англійською', type: 'text', half: true }], newItem: blank },
+      { group: 'Модель і ключ', hint: 'Ключ зберігається лише на сервері й не потрапляє на сайт. Консультант завжди попереджає, що він не лікар, і не обіцяє лікування: це правило вшите в код.' },
+      { key: 'private.provider', label: 'Сервіс', type: 'select', half: true, options: [{ value: 'anthropic', label: 'Claude (Anthropic)' }, { value: 'openai', label: 'OpenAI або сумісний' }] },
+      { key: 'private.model', label: 'Модель', type: 'text', half: true, placeholder: 'claude-haiku-5-5', hint: 'Назва моделі з кабінету сервісу.' },
+      { key: 'private.apiKey', label: 'Ключ API', type: 'password', optional: true, autocomplete: 'off', hint: a.hasKey ? 'Ключ уже збережено. Залиште поле порожнім, щоб не міняти його.' : 'Вставте ключ із кабінету сервісу.' },
+      { key: 'private.baseUrl', label: 'Адреса API', type: 'text', optional: true, placeholder: 'https://api.openai.com/v1', hint: 'Потрібна лише для сумісних з OpenAI сервісів.' },
+      { key: 'private.dailyLimit', label: 'Ліміт відповідей на добу', type: 'number', half: true, min: 1, hint: 'Захищає від несподіваних витрат.' },
+      { group: 'Інструкції', hint: 'Каталог, ціни, умови доставки й контакти консультант отримує автоматично.' },
+      { key: 'private.systemPrompt', label: 'Додаткові інструкції', type: 'textarea', rows: 6, optional: true, placeholder: 'Наприклад: звертайся на «ви», наприкінці пропонуй написати в Telegram.' },
+    ],
+    async onSubmit(draft) {
+      state.db.assistant = draft.public;
+      await saveDb('');
+      if (IS_DEMO) {
+        toast('Привітання й підказки збережено. Ключ і модель збережуться після підключення сервера.', { timeout: 8000 });
+      } else {
+        const result = await store.saveAssistant(draft.private);
+        state.assistant = result.assistant;
+        toast('Налаштування консультанта збережено');
+      }
+      viewAssistant();
+    },
+    onCancel: () => viewAssistant(),
+  });
+}
+
+function viewMissing(title, href, label) {
+  setMain(`<div class="frame"><div class="empty"><h1 class="empty__title">${esc(title)}</h1><p>Можливо, запис уже видалили.</p><a class="btn btn--primary" href="#${href}">${esc(label)}</a></div></div>`);
+}
+
+// ---------- Маршрути ----------
+
+const ROUTES = [
+  [/^\/$/, viewDashboard],
+  [/^\/orders$/, viewOrders],
+  [/^\/orders\/([^/]+)$/, viewOrder],
+  [/^\/products$/, viewProducts],
+  [/^\/products\/([^/]+)$/, viewProductForm],
+  [/^\/categories$/, viewCategories],
+  [/^\/categories\/([^/]+)$/, viewCategoryForm],
+  [/^\/articles$/, viewArticles],
+  [/^\/articles\/([^/]+)$/, viewArticleForm],
+  [/^\/messages$/, viewMessages],
+  [/^\/site\/([a-z]+)$/, viewSite],
+  [/^\/assistant$/, viewAssistant],
+];
+
+async function onRoute() {
+  if (!state) return;
+  if (skipGuard) {
+    skipGuard = false;
+    return;
+  }
+  if (current.form?.isDirty() && location.hash !== lastHash) {
+    const leave = await confirmDialog({ title: 'Вийти без збереження?', body: `Зміни у формі «${current.form.title}» не збережено. Чернетка залишиться в цьому браузері, і ви зможете до неї повернутись.`, confirm: 'Вийти без збереження', cancel: 'Залишитись' });
+    if (!leave) {
+      skipGuard = true;
+      location.hash = lastHash;
+      return;
+    }
+  }
+  lastHash = location.hash;
+  current.list?.destroy?.();
+  current = { form: null, list: null };
+  const path = decodeURIComponent(location.hash.replace(/^#/, '') || '/');
+  refreshNav(path);
+  const match = ROUTES.map(([pattern, view]) => [path.match(pattern), view]).find(([found]) => found);
+  if (match) match[1](...match[0].slice(1));
+  else viewMissing('Такого розділу немає', '/', 'На огляд');
+  $('[data-drawer-dialog]')?.close();
+  const main = $('#main');
+  main.focus({ preventScroll: true });
+  scrollTo({ top: 0 });
+}
+
+function bindGlobal() {
+  document.addEventListener('click', async (event) => {
+    const target = event.target.closest('button');
+    if (!target) return;
+    if (target.hasAttribute('data-logout')) {
+      await store.logout().catch(() => {});
+      showLogin();
+    } else if (target.hasAttribute('data-drawer')) {
+      const dialog = $('[data-drawer-dialog]');
+      const path = decodeURIComponent(location.hash.replace(/^#/, '') || '/');
+      $('[data-drawer-body]', dialog).innerHTML = `<div style="display:flex;justify-content:flex-end"><button type="button" class="icon-btn" data-drawer-close aria-label="Закрити меню" data-tip="Закрити меню">${icon('x')}</button></div>${sideHtml(path)}`;
+      dialog.showModal();
+    } else if (target.hasAttribute('data-drawer-close')) {
+      $('[data-drawer-dialog]').close();
+    } else if (target.hasAttribute('data-reset-demo')) {
+      const ok = await confirmDialog({ title: 'Скинути демо-дані?', body: 'Усі зміни, зроблені в цьому браузері, зникнуть: товари, тексти, тестові замовлення й повідомлення. Цю дію не можна скасувати.', confirm: 'Скинути демо-дані' });
+      if (!ok) return;
+      await store.resetDemo();
+      location.hash = '#/';
+      location.reload();
+    }
+  });
+  document.addEventListener('click', (event) => {
+    if (event.target instanceof HTMLDialogElement && event.target.matches('[data-drawer-dialog]')) event.target.close();
+  });
+  window.addEventListener('hashchange', onRoute);
+  window.addEventListener('beforeunload', (event) => {
+    if (current.form?.isDirty()) event.preventDefault();
+  });
+}
+
+async function start() {
+  app.className = 'boot';
+  app.innerHTML = '<p>Завантаження…</p>';
+  try {
+    const loaded = await store.load();
+    state = { ...loaded, db: { ...loaded.db, articles: loaded.db.articles || [] } };
+  } catch (error) {
+    if (error.status === 401) return showLogin();
+    app.innerHTML = `<div class="auth"><div class="auth__card"><h1 class="auth__title">Не вдалося завантажити дані</h1><p>Перевірте з’єднання і спробуйте ще раз.</p><button type="button" class="btn btn--primary" data-retry>Спробувати ще раз</button></div></div>`;
+    $('[data-retry]').addEventListener('click', start);
+    return;
+  }
+  const path = decodeURIComponent(location.hash.replace(/^#/, '') || '/');
+  renderLayout(path);
+  lastHash = location.hash;
+  if (!location.hash) history.replaceState(null, '', '#/');
+  lastHash = location.hash;
+  await onRoute();
+}
+
+async function boot() {
+  initTooltips();
+  bindGlobal();
+  try {
+    const session = await store.session();
+    if (session.authenticated) await start();
+    else showLogin();
+  } catch {
+    showLogin();
+  }
+}
+
+boot();
