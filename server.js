@@ -9,6 +9,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { openStorage } from './storage.js';
 import { createCtx, renderPage, renderDocument, buildUrls, DEFAULT_LANG } from './public/assets/js/render.js';
 import { LANGS, CURRENCIES, pick, priceIn, formatMoney } from './public/assets/js/i18n.js';
 
@@ -24,46 +25,17 @@ const VERSION = `${JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json
 
 // ---------- Сховище ----------
 
-const files = {
-  db: path.join(DATA_DIR, 'db.json'),
-  orders: path.join(DATA_DIR, 'orders.json'),
-  messages: path.join(DATA_DIR, 'messages.json'),
-  private: path.join(DATA_DIR, 'private.json'),
-};
 const state = { db: null, orders: [], messages: [], private: {}, rev: 1 };
+let storage = null;
 
-function readJson(file, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return fallback;
-  }
-}
-
-let writeQueue = Promise.resolve();
-function writeJson(file, value) {
-  writeQueue = writeQueue
-    .catch(() => {})
-    .then(async () => {
-      const tmp = `${file}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      await fsp.writeFile(tmp, JSON.stringify(value, null, 2));
-      await fsp.rename(tmp, file);
-    });
-  return writeQueue;
-}
-
-function loadState() {
+async function loadState() {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
   const seed = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'seed.json'), 'utf8'));
-  state.db = readJson(files.db, null);
-  if (!state.db) {
-    state.db = seed;
-    fs.writeFileSync(files.db, JSON.stringify(seed, null, 2));
-  }
-  state.orders = readJson(files.orders, []);
-  state.messages = readJson(files.messages, []);
-  state.private = readJson(files.private, {});
+  const opened = await openStorage({ dataDir: DATA_DIR, seed, databaseUrl: process.env.DATABASE_URL || '' });
+  storage = opened.store;
+  Object.assign(state, opened.data);
   state.rev = Number(state.private.rev) || 1;
+  console.log(`[luna] сховище: ${storage.kind === 'postgres' ? 'база PostgreSQL' : `файли в ${DATA_DIR}`}`);
 }
 
 // ---------- Адміністратор: пароль і сесія ----------
@@ -215,7 +187,7 @@ app.post('/api/orders', json, async (req, res) => {
     total: Math.round(items.reduce((sum, item) => sum + item.price * item.qty, 0) * 100) / 100,
   };
   state.orders.unshift(order);
-  await writeJson(files.orders, state.orders);
+  await storage.saveOrder(order, state.orders);
   res.json({ number: order.number });
 });
 
@@ -233,7 +205,7 @@ app.post('/api/messages', json, async (req, res) => {
   };
   if (message.name.length < 2 || message.contact.length < 5 || message.message.length < 3) return res.status(400).json({ error: 'invalid_message' });
   state.messages.unshift(message);
-  await writeJson(files.messages, state.messages);
+  await storage.saveMessage(message, state.messages);
   res.json({ ok: true });
 });
 
@@ -389,8 +361,8 @@ app.put('/api/admin/db', requireAdmin, bigJson, async (req, res) => {
   state.db = db;
   state.rev += 1;
   state.private.rev = state.rev;
-  await writeJson(files.db, state.db);
-  await writeJson(files.private, state.private);
+  await storage.saveDb(state.db);
+  await storage.savePrivate(state.private);
   res.json({ rev: state.rev });
 });
 
@@ -408,7 +380,7 @@ app.put('/api/admin/assistant', requireAdmin, json, async (req, res) => {
   if (typeof body.apiKey === 'string' && body.apiKey.trim()) next.apiKey = body.apiKey.trim().slice(0, 400);
   if (body.clearKey === true) next.apiKey = '';
   state.private.assistant = next;
-  await writeJson(files.private, state.private);
+  await storage.savePrivate(state.private);
   res.json({ assistant: adminAssistantView() });
 });
 
@@ -418,24 +390,24 @@ app.patch('/api/admin/orders/:id', requireAdmin, json, async (req, res) => {
   if (!order) return res.status(404).json({ error: 'not_found' });
   if (ORDER_STATUSES.includes(req.body?.status)) order.status = req.body.status;
   if (typeof req.body?.note === 'string') order.note = clip(req.body.note, 2000);
-  await writeJson(files.orders, state.orders);
+  await storage.saveOrder(order, state.orders);
   res.json({ order });
 });
 app.delete('/api/admin/orders/:id', requireAdmin, async (req, res) => {
   state.orders = state.orders.filter((item) => item.id !== req.params.id);
-  await writeJson(files.orders, state.orders);
+  await storage.deleteOrder(req.params.id, state.orders);
   res.json({ ok: true });
 });
 app.patch('/api/admin/messages/:id', requireAdmin, json, async (req, res) => {
   const message = state.messages.find((item) => item.id === req.params.id);
   if (!message) return res.status(404).json({ error: 'not_found' });
   if (typeof req.body?.read === 'boolean') message.read = req.body.read;
-  await writeJson(files.messages, state.messages);
+  await storage.saveMessage(message, state.messages);
   res.json({ message });
 });
 app.delete('/api/admin/messages/:id', requireAdmin, async (req, res) => {
   state.messages = state.messages.filter((item) => item.id !== req.params.id);
-  await writeJson(files.messages, state.messages);
+  await storage.deleteMessage(req.params.id, state.messages);
   res.json({ ok: true });
 });
 
@@ -591,7 +563,13 @@ app.use((error, req, res, next) => {
   res.status(500).type('text').send('Server error');
 });
 
-loadState();
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[luna] http://localhost:${PORT}  дані: ${DATA_DIR}`);
-});
+loadState()
+  .then(() => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`[luna] http://localhost:${PORT}  дані: ${DATA_DIR}`);
+    });
+  })
+  .catch((error) => {
+    console.error('[luna] Не вдалося відкрити сховище даних:', error.message);
+    process.exit(1);
+  });
