@@ -52,6 +52,32 @@ class FileStore {
 
   saveDb(db) { return this.write('db', db); }
   savePrivate(value) { return this.write('private', value); }
+
+  // Історія: попередні версії товарів і текстів, по файлу на версію.
+  historyDir() {
+    const dir = path.join(path.dirname(this.files.db), 'history');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  async addHistory(db, keep = 30) {
+    const dir = this.historyDir();
+    await fsp.writeFile(path.join(dir, `${Date.now()}.json`), JSON.stringify(db));
+    const names = (await fsp.readdir(dir)).filter((name) => /^\d+\.json$/.test(name)).sort();
+    for (const name of names.slice(0, Math.max(0, names.length - keep))) await fsp.rm(path.join(dir, name), { force: true });
+  }
+  async listHistory() {
+    const dir = this.historyDir();
+    const names = (await fsp.readdir(dir)).filter((name) => /^\d+\.json$/.test(name)).sort().reverse();
+    return names.map((name) => {
+      const data = readJson(path.join(dir, name), {});
+      return { id: name.replace('.json', ''), createdAt: new Date(Number(name.replace('.json', ''))).toISOString(), products: data.products?.length || 0, articles: data.articles?.length || 0 };
+    });
+  }
+  async getHistory(id) {
+    if (!/^\d+$/.test(String(id))) return null;
+    return readJson(path.join(this.historyDir(), `${id}.json`), null);
+  }
+
   saveOrder(order, all) { return this.write('orders', all); }
   deleteOrder(id, all) { return this.write('orders', all); }
   saveMessage(message, all) { return this.write('messages', all); }
@@ -72,6 +98,7 @@ class PgStore {
       CREATE TABLE IF NOT EXISTS luna_kv (key text PRIMARY KEY, value jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
       CREATE TABLE IF NOT EXISTS luna_orders (id text PRIMARY KEY, created_at timestamptz NOT NULL, data jsonb NOT NULL);
       CREATE TABLE IF NOT EXISTS luna_messages (id text PRIMARY KEY, created_at timestamptz NOT NULL, data jsonb NOT NULL);
+      CREATE TABLE IF NOT EXISTS luna_history (id bigserial PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now(), data jsonb NOT NULL);
     `);
   }
 
@@ -89,6 +116,21 @@ class PgStore {
 
   saveDb(db) { return this.setKey('db', db); }
   savePrivate(value) { return this.setKey('private', value); }
+
+  // Історія: попередні версії товарів і текстів.
+  async addHistory(db, keep = 30) {
+    await this.pool.query('INSERT INTO luna_history (data) VALUES ($1)', [JSON.stringify(db)]);
+    await this.pool.query('DELETE FROM luna_history WHERE id NOT IN (SELECT id FROM luna_history ORDER BY id DESC LIMIT $1)', [keep]);
+  }
+  async listHistory() {
+    const result = await this.pool.query("SELECT id, created_at, jsonb_array_length(COALESCE(data->'products', '[]'::jsonb)) AS products, jsonb_array_length(COALESCE(data->'articles', '[]'::jsonb)) AS articles FROM luna_history ORDER BY id DESC");
+    return result.rows.map((row) => ({ id: String(row.id), createdAt: new Date(row.created_at).toISOString(), products: Number(row.products), articles: Number(row.articles) }));
+  }
+  async getHistory(id) {
+    if (!/^\d+$/.test(String(id))) return null;
+    const result = await this.pool.query('SELECT data FROM luna_history WHERE id = $1', [id]);
+    return result.rows[0]?.data || null;
+  }
 
   saveRow(table, record) {
     return this.pool.query(`INSERT INTO ${table} (id, created_at, data) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data`, [record.id, record.createdAt || new Date().toISOString(), JSON.stringify(record)]);

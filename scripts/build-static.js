@@ -28,6 +28,7 @@ function routeFor(name) {
   if (name === 'catalog') return { name, query: {} };
   // Товар і стаття в статичній версії відкриваються через ?slug=, тому сторінка збирається як заготовка.
   if (name === 'product' || name === 'article') return { name, pending: true };
+  if (name === 'page') return { name: 'custom', pending: true };
   return { name };
 }
 

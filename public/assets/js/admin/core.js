@@ -36,7 +36,7 @@ function blobToDataUrl(blob) {
 }
 
 /** Зменшує фото в браузері та перекодовує у WebP (або JPEG, якщо WebP недоступний). */
-export async function prepareImage(file, maxSide = 1600, quality = 0.86) {
+export async function prepareImage(file, maxSide = 1600, quality = 0.86, format = 'webp') {
   const bitmap = await createImageBitmap(file);
   const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
   const canvas = document.createElement('canvas');
@@ -44,6 +44,7 @@ export async function prepareImage(file, maxSide = 1600, quality = 0.86) {
   canvas.height = Math.round(bitmap.height * scale);
   canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   const encode = (type) => new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+  if (format === 'png') return encode('image/png');
   let blob = await encode('image/webp');
   if (!blob || blob.type !== 'image/webp') blob = await encode('image/jpeg');
   return blob;
@@ -64,12 +65,18 @@ const serverStore = {
     return api('db', { method: 'PUT', body: { db, rev } });
   },
   saveAssistant: (config) => api('assistant', { method: 'PUT', body: config }),
+  translate: (texts, to) => api('translate', { method: 'POST', body: { texts, to } }),
+  history: () => api('history'),
+  restoreHistory: (id) => api(`history/${encodeURIComponent(id)}/restore`, { method: 'POST' }),
+  saveNotify: (config) => api('notify', { method: 'PUT', body: config }),
+  detectChat: () => api('notify/detect', { method: 'POST' }),
+  testNotify: () => api('notify/test', { method: 'POST' }),
   updateOrder: (id, patch) => api(`orders/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
   deleteOrder: (id) => api(`orders/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   updateMessage: (id, patch) => api(`messages/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
   deleteMessage: (id) => api(`messages/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  async uploadImage(file) {
-    const blob = await prepareImage(file);
+  async uploadImage(file, { format = 'webp', maxSide = 1600 } = {}) {
+    const blob = await prepareImage(file, maxSide, 0.86, format);
     const result = await api('upload', { method: 'POST', raw: blob, type: blob.type });
     return result.url;
   },
@@ -123,6 +130,12 @@ const demoStore = {
   async saveAssistant() {
     throw Object.assign(new Error('demo'), { demo: true });
   },
+  async translate() {
+    throw Object.assign(new Error('demo'), { demo: true });
+  },
+  async history() {
+    return { items: [] };
+  },
   async updateOrder(id, patch) {
     const state = await loadDemoState();
     const order = state.orders.find((item) => item.id === id);
@@ -149,8 +162,8 @@ const demoStore = {
     await saveDemoState(state);
     return { ok: true };
   },
-  async uploadImage(file) {
-    return blobToDataUrl(await prepareImage(file, 1000, 0.8));
+  async uploadImage(file, { format = 'webp', maxSide = 1000 } = {}) {
+    return blobToDataUrl(await prepareImage(file, Math.min(maxSide, 1000), 0.8, format));
   },
   async uploadVideo() {
     throw Object.assign(new Error('demo'), { demo: true });
@@ -394,10 +407,11 @@ export function mountForm(host, config) {
     const describe = `${field.hint ? `${id}-hint ` : ''}${id}-error`.trim();
     const common = `id="${id}" data-path="${esc(path)}" aria-describedby="${describe}"${error ? ' aria-invalid="true"' : ''}`;
     const text = value == null ? '' : String(value);
+    const placeholder = field.defaults ? field.defaults[lang] || '' : field.placeholder || '';
     let input = '';
     switch (field.type) {
       case 'textarea':
-        input = `<textarea ${common} rows="${field.rows || 4}"${field.placeholder ? ` placeholder="${esc(field.placeholder)}"` : ''}>${esc(text)}</textarea>`;
+        input = `<textarea ${common} rows="${field.rows || 4}"${placeholder ? ` placeholder="${esc(placeholder)}"` : ''}>${esc(text)}</textarea>`;
         break;
       case 'number':
         input = `<input ${common} type="number" inputmode="decimal" min="${field.min ?? 0}" step="${field.step ?? 'any'}" value="${esc(text === '0' && field.blankZero ? '' : text)}" data-type="number">`;
@@ -438,7 +452,7 @@ export function mountForm(host, config) {
             ${text ? `<img class="media__preview" src="${esc(/^(data:|blob:|https?:)/i.test(text) ? text : BASE + text.replace(/^\/+/, ''))}" alt="">` : `<div class="media__preview media__preview--empty">${icon('image', { size: 28 })}</div>`}
             <div class="media__body">
               <div class="media__actions">
-                <button type="button" class="btn btn--outline" data-upload-image="${esc(path)}">${icon('upload', { size: 18 })}<span>Завантажити зображення</span></button>
+                <button type="button" class="btn btn--outline" data-upload-image="${esc(path)}" data-format="${esc(field.format || 'webp')}" data-max="${Number(field.maxSide) || 1600}">${icon('upload', { size: 18 })}<span>Завантажити зображення</span></button>
                 ${text ? `<button type="button" class="btn btn--text" data-clear="${esc(path)}">Прибрати зображення</button>` : ''}
               </div>
               <label class="sr-only" for="${id}">Адреса зображення: ${esc(field.label)}</label>
@@ -453,7 +467,7 @@ export function mountForm(host, config) {
           <div class="media__actions"><button type="button" class="btn btn--outline" data-upload-video="${esc(path)}">${icon('upload', { size: 18 })}<span>Завантажити відео</span></button>${text ? `<button type="button" class="btn btn--text" data-clear="${esc(path)}">Прибрати відео</button>` : ''}</div>`;
         break;
       default:
-        input = `<input ${common} type="${field.type === 'password' ? 'password' : field.type === 'date' ? 'date' : 'text'}" value="${esc(text)}"${field.placeholder ? ` placeholder="${esc(field.placeholder)}"` : ''}${field.autocomplete ? ` autocomplete="${field.autocomplete}"` : ''}${field.type === 'slug' ? ' data-type="slug" spellcheck="false"' : ''}>`;
+        input = `<input ${common} type="${field.type === 'password' ? 'password' : field.type === 'date' ? 'date' : 'text'}" value="${esc(text)}"${placeholder ? ` placeholder="${esc(placeholder)}"` : ''}${field.autocomplete ? ` autocomplete="${field.autocomplete}"` : ''}${field.type === 'slug' ? ' data-type="slug" spellcheck="false"' : ''}>`;
     }
     return `<div class="field${error ? ' is-invalid' : ''}" data-field="${esc(prefix + field.key)}">
       <label for="${id}">${esc(field.label)}${field.i18n ? `<span class="field__lang">${lang.toUpperCase()}</span>` : ''}${field.optional ? ' <span class="field__optional">(необов’язково)</span>' : ''}</label>
@@ -547,7 +561,7 @@ export function mountForm(host, config) {
     const langbar = hasI18n
       ? `<div class="langbar"><div class="langs" role="group" aria-label="Мова полів">${LANGS.map(
           (code) => `<button type="button" aria-pressed="${code === lang}" data-lang="${code}">${esc(LANG_NAMES[code])}${code !== 'uk' && missingIn(code) ? '<span class="langs__dot" aria-hidden="true"></span><span class="sr-only"> (є поля без перекладу)</span>' : ''}</button>`
-        ).join('')}</div></div><p class="langbar__hint">Поля з позначкою мови мають окремий текст для кожної мови. Якщо переклад порожній, на сайті покажеться український текст.</p>`
+        ).join('')}</div><button type="button" class="btn btn--outline" data-translate>${icon('globe', { size: 18 })}<span>Перекласти порожні поля</span></button><button type="button" class="btn btn--text" data-translate-all>Перекласти все заново</button></div><p class="langbar__hint">Поля з позначкою мови мають окремий текст для кожної мови. Якщо переклад порожній, на сайті покажеться український текст.</p>`
       : '';
     const danger = config.danger
       ? `<section class="danger-zone"><h2 class="form__group-title">${esc(config.danger.label)}</h2><p>${esc(config.danger.text)}</p><button type="button" class="btn btn--danger-outline" data-delete>${icon('trash', { size: 18 })}<span>${esc(config.danger.label)}</span></button></section>`
@@ -662,6 +676,59 @@ export function mountForm(host, config) {
     }
   }
 
+  /** Перекладає поля з української на польську й англійську через підключену нейронку. */
+  async function translateFields(button, overwrite) {
+    const jobs = { pl: {}, en: {} };
+    walk(config.fields, '', (field, prefix) => {
+      if (!field.i18n) return;
+      const base = `${prefix}${field.key}`;
+      const value = getPath(draft, base) || {};
+      const source = String(value.uk || '').trim();
+      if (!source) return;
+      for (const code of ['pl', 'en']) {
+        if (overwrite || !String(value[code] || '').trim()) jobs[code][base] = source;
+      }
+    });
+    const total = Object.keys(jobs.pl).length + Object.keys(jobs.en).length;
+    if (!total) {
+      toast(overwrite ? 'Немає українських текстів для перекладу.' : 'Усі поля вже мають переклад. Щоб оновити його, натисніть «Перекласти все заново».');
+      return;
+    }
+    if (overwrite) {
+      const ok = await confirmDialog({ title: 'Перекласти все заново?', body: 'Польські й англійські тексти в цій формі буде замінено новим перекладом з української.', confirm: 'Перекласти заново', destructive: false });
+      if (!ok) return;
+    }
+    const done = busy(button, 'Перекладаємо…');
+    let filled = 0;
+    try {
+      for (const code of ['pl', 'en']) {
+        if (!Object.keys(jobs[code]).length) continue;
+        const result = await store.translate(jobs[code], code);
+        for (const [base, text] of Object.entries(result.texts || {})) {
+          const value = getPath(draft, base);
+          const next = value && typeof value === 'object' ? value : { uk: jobs[code][base] };
+          next[code] = text;
+          setPath(draft, base, next);
+          filled += 1;
+        }
+      }
+      done();
+      markDirty();
+      render();
+      toast(`Перекладено полів: ${filled}. Перегляньте переклад на вкладках Polski та English і натисніть «Зберегти зміни».`, { timeout: 9000 });
+    } catch (error) {
+      done();
+      if (filled) {
+        markDirty();
+        render();
+      }
+      if (error?.demo) toast('У демо-версії автопереклад недоступний. Він працює на сайті, підключеному до сервера.', { type: 'error', timeout: 8000 });
+      else if (error?.status === 503) toast('Спершу підключіть нейронку: розділ «ШІ-консультант», поля «Модель» і «Ключ API».', { type: 'error', timeout: 9000 });
+      else if (error?.status === 429) toast('Забагато перекладів за годину. Спробуйте трохи пізніше.', { type: 'error' });
+      else errorToast('Не вдалося перекласти. Перевірте ключ і баланс нейронки та спробуйте ще раз.', error);
+    }
+  }
+
   function pickFile(accept) {
     return new Promise((resolve) => {
       const input = document.createElement('input');
@@ -720,6 +787,8 @@ export function mountForm(host, config) {
         drafts.clear();
         await config.danger.onDelete();
       }
+    } else if (target.hasAttribute('data-translate') || target.hasAttribute('data-translate-all')) {
+      await translateFields(target, target.hasAttribute('data-translate-all'));
     } else if (target.dataset.listAdd) {
       const base = target.dataset.listAdd;
       const found = [];
@@ -778,7 +847,7 @@ export function mountForm(host, config) {
       if (!file) return;
       const done = busy(target, 'Завантажуємо…');
       try {
-        setPath(draft, path, await store.uploadImage(file));
+        setPath(draft, path, await store.uploadImage(file, { format: target.dataset.format || 'webp', maxSide: Number(target.dataset.max) || 1600 }));
         markDirty();
         done();
         render();

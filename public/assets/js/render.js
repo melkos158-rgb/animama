@@ -9,7 +9,7 @@ import { tr, pick, priceIn, convert, formatMoney, LANGS, LANG_NAMES, LANG_SHORT,
 
 export const DEFAULT_LANG = 'uk';
 export const PAGE_SIZE = 12;
-export const STATIC_PAGES = ['catalog', 'product', 'articles', 'article', 'about', 'info', 'contacts', 'cart'];
+export const STATIC_PAGES = ['catalog', 'product', 'articles', 'article', 'page', 'about', 'info', 'contacts', 'cart'];
 
 const SOCIALS = [
   ['instagram', 'Instagram'],
@@ -40,6 +40,7 @@ export function buildUrls(base, isStatic, lang) {
     product: (slug) => (isStatic ? `${root}product/?slug=${encodeURIComponent(slug)}` : `${root}product/${encodeURIComponent(slug)}`),
     articles: () => page('articles'),
     article: (slug) => (isStatic ? `${root}article/?slug=${encodeURIComponent(slug)}` : `${root}articles/${encodeURIComponent(slug)}`),
+    custom: (slug) => (isStatic ? `${root}page/?slug=${encodeURIComponent(slug)}` : `${root}page/${encodeURIComponent(slug)}`),
   };
 }
 
@@ -49,6 +50,7 @@ export function routeUrl(urls, route) {
     case 'product': return route.slug ? urls.product(route.slug) : urls.catalog();
     case 'articles': return urls.articles();
     case 'article': return route.slug ? urls.article(route.slug) : urls.articles();
+    case 'custom': return route.slug ? urls.custom(route.slug) : urls.home();
     case 'about':
     case 'info':
     case 'contacts':
@@ -270,28 +272,61 @@ function currencySwitch(ctx, id) {
 </div>`;
 }
 
-function navItems(ctx) {
-  return [
+/** Власні сторінки з адмінки, які можна показувати. */
+function customPages(ctx) {
+  return (ctx.db.pages?.custom || []).filter((item) => item && item.slug && item.published !== false && ctx.loc(item.title));
+}
+
+/** Пункти меню: place = 'nav' для шапки, 'footer' для підвалу. */
+function navItems(ctx, place = 'nav') {
+  const custom = customPages(ctx)
+    .filter((item) => (place === 'nav' ? item.inNav : item.inNav || item.inFooter !== false))
+    .map((item) => [`custom:${item.slug}`, ctx.urls.custom(item.slug), ctx.loc(item.title), []]);
+  const items = [
     ['catalog', ctx.urls.catalog(), ctx.t('nav.catalog'), ['catalog', 'product']],
     ['articles', ctx.urls.articles(), ctx.t('nav.articles'), ['articles', 'article']],
     ['about', ctx.urls.page('about'), ctx.t('nav.about'), ['about']],
     ['info', ctx.urls.page('info'), ctx.t('nav.info'), ['info']],
-    ['contacts', ctx.urls.page('contacts'), ctx.t('nav.contacts'), ['contacts']],
   ];
+  return [...items, ...custom, ['contacts', ctx.urls.page('contacts'), ctx.t('nav.contacts'), ['contacts']]];
 }
 
-function navLinks(ctx) {
-  return navItems(ctx)
-    .map(([, href, label, active]) => `<li><a href="${esc(href)}"${active.includes(ctx.route.name) ? ' aria-current="page"' : ''}>${esc(label)}</a></li>`)
+function navLinks(ctx, place = 'nav') {
+  return navItems(ctx, place)
+    .map(([id, href, label, active]) => {
+      const current = active.includes(ctx.route.name) || (ctx.route.name === 'custom' && id === `custom:${ctx.route.slug}`);
+      return `<li><a href="${esc(href)}"${current ? ' aria-current="page"' : ''}>${esc(label)}</a></li>`;
+    })
     .join('');
+}
+
+/** Логотип: завантажене зображення, інакше назва магазину текстом, інакше стандартний знак Luna. */
+function brandLogo(ctx) {
+  const s = ctx.settings;
+  const name = String(s.siteName || 'Luna').trim() || 'Luna';
+  if (s.logo) {
+    const dark = s.logoDark ? `<img class="logo logo--img logo--dark" src="${esc(ctx.asset(s.logoDark))}" alt="">` : '';
+    return `<img class="logo logo--img${dark ? ' logo--light' : ''}" src="${esc(ctx.asset(s.logo))}" alt="${esc(name)}">${dark}`;
+  }
+  if (name !== 'Luna') return `<span class="logo logo--text">${esc(name)}</span>`;
+  return logo({ label: name });
+}
+
+/** Смуга оголошення над шапкою: акція, зміна графіка тощо. */
+function announcement(ctx) {
+  const a = ctx.settings.announcement || {};
+  const text = a.enabled ? ctx.loc(a.text) : '';
+  if (!text) return '';
+  const href = safeUrl(a.url) || (String(a.url || '').startsWith('/') ? ctx.base + String(a.url).replace(/^\/+/, '') : '');
+  return `<p class="announce">${href ? `<a href="${esc(href)}">${esc(text)}</a>` : esc(text)}</p>`;
 }
 
 export function renderHeader(ctx) {
   const name = esc(ctx.settings.siteName || 'Luna');
-  return `<header class="site-header" data-header>
+  return `${announcement(ctx)}<header class="site-header" data-header>
   <div class="wrap site-header__inner">
     <button type="button" class="icon-btn site-header__menu" data-open="nav" aria-label="${esc(ctx.t('ui.openMenu'))}" data-tip="${esc(ctx.t('ui.openMenu'))}">${icon('menu')}</button>
-    <a class="site-header__logo" href="${esc(ctx.urls.home())}" aria-label="${name}: ${esc(ctx.t('ui.home'))}">${logo({ label: ctx.settings.siteName || 'Luna' })}</a>
+    <a class="site-header__logo" href="${esc(ctx.urls.home())}" aria-label="${name}: ${esc(ctx.t('ui.home'))}">${brandLogo(ctx)}</a>
     <nav class="site-nav" aria-label="${esc(ctx.t('nav.main'))}"><ul>${navLinks(ctx)}</ul></nav>
     <div class="site-header__tools">
       <div class="site-header__switches">${langSwitch(ctx, 'menu-lang')}${currencySwitch(ctx, 'menu-currency')}</div>
@@ -310,11 +345,11 @@ export function renderFooter(ctx) {
   return `<footer class="site-footer">
   <div class="wrap site-footer__inner">
     <div class="site-footer__brand">
-      <a class="site-footer__logo" href="${esc(ctx.urls.home())}" aria-label="${esc(s.siteName || 'Luna')}">${logo({ label: s.siteName || 'Luna' })}</a>
+      <a class="site-footer__logo" href="${esc(ctx.urls.home())}" aria-label="${esc(s.siteName || 'Luna')}">${brandLogo(ctx)}</a>
       ${contactList(ctx)}
       ${socialLinks(ctx)}
     </div>
-    <nav class="site-footer__nav" aria-label="${esc(ctx.t('footer.nav'))}"><ul>${navLinks(ctx)}</ul></nav>
+    <nav class="site-footer__nav" aria-label="${esc(ctx.t('footer.nav'))}"><ul>${navLinks(ctx, 'footer')}</ul></nav>
     <div class="site-footer__notes">
       <p>${esc(ctx.loc(s.disclaimer))}</p>
       <p>${esc(ctx.loc(s.brandNote))}</p>
@@ -408,6 +443,8 @@ function renderHome(ctx) {
   const benefits = (home.benefits || [])
     .map((item) => `<li>${icon(item.icon, { size: 30 })}<span>${esc(ctx.loc(item.label))}</span></li>`)
     .join('');
+  // Перемикачі блоків з адмінки: блок показується, доки його явно не вимкнули.
+  const show = (key) => home.show?.[key] !== false;
   const chatButton = db.assistant?.enabled && ctx.loc(hero.cta2)
     ? `<button type="button" class="btn btn--ghost" data-chat-open>${icon('message', { size: 20 })}<span>${esc(ctx.loc(hero.cta2))}</span></button>`
     : '';
@@ -428,32 +465,32 @@ function renderHome(ctx) {
       <div class="moon">${img(ctx, hero.image, ctx.loc(hero.imageAlt), { width: 900, height: 900, lazy: false, priority: true })}</div>
     </div>
   </div>
-  ${trust ? `<div class="wrap"><ul class="trust">${trust}</ul></div>` : ''}
+  ${trust && show('trust') ? `<div class="wrap"><ul class="trust">${trust}</ul></div>` : ''}
 </section>
-${needs ? `<section class="section" aria-labelledby="needs-title"><div class="wrap">
+${needs && show('needs') ? `<section class="section" aria-labelledby="needs-title"><div class="wrap">
   <h2 class="section__title" id="needs-title">${esc(ctx.loc(home.needsTitle))}</h2>
   <ul class="needs">${needs}</ul>
 </div></section>` : ''}
-${picks.length ? `<section class="section section--tint" aria-labelledby="featured-title"><div class="wrap">
+${picks.length && show('featured') ? `<section class="section section--tint" aria-labelledby="featured-title"><div class="wrap">
   <div class="section__head">
     <h2 class="section__title" id="featured-title">${esc(ctx.loc(home.featuredTitle))}</h2>
     <a class="link-arrow" href="${esc(ctx.urls.catalog())}"><span>${esc(ctx.t('ui.allProducts'))}</span>${icon('arrow-right', { size: 18 })}</a>
   </div>
   <div class="product-grid">${picks.map((item) => productCard(ctx, item)).join('')}</div>
 </div></section>` : ''}
-${stepItems ? `<section class="section section--night" aria-labelledby="steps-title"><div class="wrap">
+${stepItems && show('steps') ? `<section class="section section--night" aria-labelledby="steps-title"><div class="wrap">
   <h2 class="section__title" id="steps-title">${esc(ctx.loc(steps.title))}</h2>
   <ol class="steps">${stepItems}</ol>
   ${videoHtml ? `<div class="home-video"><div class="home-video__copy"><h3>${esc(ctx.loc(video.title))}</h3>${ctx.loc(video.text) ? `<p>${esc(ctx.loc(video.text))}</p>` : ''}</div>${videoHtml}</div>` : ''}
 </div></section>` : ''}
-${articles.length ? `<section class="section section--tint" aria-labelledby="articles-title"><div class="wrap">
+${articles.length && show('articles') ? `<section class="section section--tint" aria-labelledby="articles-title"><div class="wrap">
   <div class="section__head">
     <h2 class="section__title" id="articles-title">${esc(ctx.loc(home.articlesTitle))}</h2>
     <a class="link-arrow" href="${esc(ctx.urls.articles())}"><span>${esc(ctx.t('ui.allArticles'))}</span>${icon('arrow-right', { size: 18 })}</a>
   </div>
   <div class="article-grid">${articles.map((item) => articleCard(ctx, item)).join('')}</div>
 </div></section>` : ''}
-<section class="section" aria-labelledby="about-title"><div class="wrap band">
+${show('about') ? `<section class="section" aria-labelledby="about-title"><div class="wrap band">
   <div class="band__about">
     <h2 class="section__title" id="about-title">${esc(ctx.loc(about.title))}</h2>
     <p>${esc(ctx.loc(about.text))}</p>
@@ -465,7 +502,7 @@ ${articles.length ? `<section class="section section--tint" aria-labelledby="art
     ${contactList(ctx)}
     ${socialLinks(ctx)}
   </div>
-</div></section>`;
+</div></section>` : ''}`;
 }
 
 /** Фільтрація, пошук і сортування каталогу. */
@@ -560,6 +597,7 @@ function renderProduct(ctx, product) {
   const related = (db.products || []).filter((item) => item.categoryId === product.categoryId && item.id !== product.id).slice(0, 4);
   const section = (key, html) => (html ? `<section class="spec"><h2 class="spec__title">${esc(ctx.t(key))}</h2><div class="prose">${html}</div></section>` : '');
   const note = category ? ctx.loc(category.note) : '';
+  const gallery = [product.image, ...(Array.isArray(product.images) ? product.images.map((item) => (typeof item === 'string' ? item : item?.src)) : [])].filter(Boolean);
   const free = Number(ctx.settings.freeDeliveryFrom) || 0;
   const freeNote = free
     ? `<p class="buy__note">${icon('truck', { size: 20 })}<span>${ctx.t('product.freeFrom', { amount: '%%' }).split('%%').map(esc).join(moneySpan(ctx, free))}</span></p>`
@@ -588,7 +626,8 @@ function renderProduct(ctx, product) {
   ])}
   <article class="product">
     <div class="product__media">
-      <div class="product__image">${img(ctx, product.image, product.name, { width: 1000, height: 1000, lazy: false, priority: true })}${badgeHtml(ctx, product)}</div>
+      <div class="product__image" data-gallery-main>${img(ctx, product.image, product.name, { width: 1000, height: 1000, lazy: false, priority: true })}${badgeHtml(ctx, product)}</div>
+      ${gallery.length > 1 ? `<ul class="product__thumbs" aria-label="${esc(ctx.t('product.photos'))}">${gallery.map((src, index) => `<li><button type="button" data-gallery-thumb="${esc(ctx.asset(src))}" aria-label="${esc(ctx.t('product.photo', { n: index + 1 }))}" aria-pressed="${index === 0}">${img(ctx, src, '', { width: 160, height: 160 })}</button></li>`).join('')}</ul>` : ''}
       ${ctx.loc(ctx.settings.photoNote) ? `<p class="product__photo-note">${esc(ctx.loc(ctx.settings.photoNote))}</p>` : ''}
     </div>
     <div class="product__summary">
@@ -817,6 +856,19 @@ function renderCart(ctx) {
 </div>`;
 }
 
+function renderCustom(ctx, item) {
+  const video = videoBlock(ctx, item.video, item.image, ctx.loc(item.title));
+  return `<div class="wrap">
+  ${breadcrumbs(ctx, [{ label: ctx.loc(item.title) }])}
+  <article class="article">
+    <header class="page-head"><h1 class="page-title">${esc(ctx.loc(item.title))}</h1>${ctx.loc(item.lead) ? `<p class="page-lead">${esc(ctx.loc(item.lead))}</p>` : ''}</header>
+    ${item.image && !video ? `<div class="article__cover">${img(ctx, item.image, '', { width: 1280, height: 720, lazy: false, priority: true })}</div>` : ''}
+    ${video ? `<div class="article__video">${video}</div>` : ''}
+    <div class="prose article__body">${richText(ctx.loc(item.body))}</div>
+  </article>
+</div>`;
+}
+
 function renderNotFound(ctx) {
   return `<div class="wrap">${emptyState(ctx.t('notfound.title'), ctx.t('notfound.text'), `<a class="btn btn--primary" href="${esc(ctx.urls.catalog())}">${esc(ctx.t('ui.openCatalog'))}</a>`, 'h1')}</div>`;
 }
@@ -970,6 +1022,24 @@ export function renderPage(ctx) {
       page.trail = [{ name: ctx.t('articles.title'), path: serverUrls.articles() }, { name: ctx.loc(article.title), path: serverUrls.article(article.slug) }];
       break;
     }
+    case 'custom': {
+      const item = customPages(ctx).find((entry) => entry.slug === ctx.route.slug);
+      if (!item) {
+        if (ctx.route.pending) {
+          page.main = loadingMain(ctx);
+          page.title = siteName;
+          page.noindex = true;
+          break;
+        }
+        return notFound(ctx, page);
+      }
+      page.title = withSite(ctx.loc(item.title));
+      page.description = ctx.loc(item.lead) || firstParagraph(ctx.loc(item.body), 160) || page.description;
+      page.main = renderCustom(ctx, item);
+      page.image = item.image || page.image;
+      page.trail = [{ name: ctx.loc(item.title), path: serverUrls.custom(item.slug) }];
+      break;
+    }
     case 'about':
       page.title = withSite(ctx.loc(db.pages?.about?.title));
       page.description = firstParagraph(ctx.loc(db.pages?.about?.lead), 160);
@@ -1022,7 +1092,7 @@ export function renderDocument(ctx, page = renderPage(ctx)) {
         .join('\n')
     : '';
   const imagePath = String(page.image || '');
-  const ogImage = /^https?:/i.test(imagePath) ? imagePath : ctx.siteUrl && imagePath && !/^data:/i.test(imagePath) ? `${ctx.siteUrl}/${ctx.route.name === 'home' ? 'assets/img/og.jpg' : imagePath.replace(/^\/+/, '')}` : '';
+  const ogImage = /^https?:/i.test(imagePath) ? imagePath : ctx.siteUrl && imagePath && !/^data:/i.test(imagePath) ? `${ctx.siteUrl}/${ctx.route.name === 'home' ? String(s.seo?.image || 'assets/img/og.jpg').replace(/^\/+/, '') : imagePath.replace(/^\/+/, '')}` : '';
   const ld = jsonLd(ctx, page, canonical)
     .map((item) => `<script type="application/ld+json">${JSON.stringify(item).replace(/</g, '\\u003c')}</script>`)
     .join('\n');
@@ -1048,15 +1118,16 @@ ${canonical ? `<meta property="og:url" content="${esc(canonical)}">` : ''}
 ${ogImage ? `<meta property="og:image" content="${esc(ogImage)}">\n<meta name="twitter:card" content="summary_large_image">` : ''}
 <meta name="theme-color" content="#F6FAFE" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#050A12" media="(prefers-color-scheme: dark)">
-<link rel="icon" href="${a('assets/img/favicon.svg')}" type="image/svg+xml">
-<link rel="icon" href="${a('assets/img/favicon-32.png')}" sizes="32x32" type="image/png">
-<link rel="apple-touch-icon" href="${a('assets/img/apple-touch-icon.png')}">
+${s.favicon
+    ? `<link rel="icon" href="${esc(ctx.asset(s.favicon))}" type="image/png">\n<link rel="apple-touch-icon" href="${esc(ctx.asset(s.favicon))}">`
+    : `<link rel="icon" href="${a('assets/img/favicon.svg')}" type="image/svg+xml">\n<link rel="icon" href="${a('assets/img/favicon-32.png')}" sizes="32x32" type="image/png">\n<link rel="apple-touch-icon" href="${a('assets/img/apple-touch-icon.png')}">`}
 <link rel="preload" href="${a(`assets/fonts/cormorant-garamond-${fontSubset}-600-normal.woff2`)}" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="${a(`assets/fonts/nunito-sans-${fontSubset}-wght-normal.woff2`)}" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="${a('assets/css/site.css')}${v}">
 ${themeFontFiles(s.design).map((file) => `<link rel="stylesheet" href="${a(`assets/fonts/${file}`)}" data-theme-font>`).join('\n')}
 <style id="luna-theme">${themeCss(s.design).replace(/</g, '')}</style>
 <script src="${a('assets/js/boot.js')}${v}"></script>
+${s.uiText && Object.keys(s.uiText).length ? `<script type="application/json" id="luna-ui">${JSON.stringify(s.uiText).replace(/</g, '\\u003c')}</script>` : ''}
 ${ld}
 </head>
 <body>

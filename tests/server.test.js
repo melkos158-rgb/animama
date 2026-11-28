@@ -169,6 +169,50 @@ test('завантаження: приймаються лише справжні
   assert.equal(notVideo.status, 400);
 });
 
+test('історія змін: попередню версію можна повернути', async () => {
+  const before = await (await admin('state')).json();
+  const original = before.db.products[1].name;
+  const changed = structuredClone(before.db);
+  changed.products[1].name = 'Змінена назва';
+  assert.equal((await admin('db', { method: 'PUT', body: JSON.stringify({ db: changed, rev: before.rev }) })).status, 200);
+  const history = await (await admin('history')).json();
+  assert.ok(history.items.length >= 1);
+  const oldest = history.items[history.items.length - 1];
+  const restored = await admin(`history/${oldest.id}/restore`, { method: 'POST' });
+  assert.equal(restored.status, 200);
+  const after = await (await admin('state')).json();
+  assert.notEqual(after.db.products.find((item) => item.id === before.db.products[1].id)?.name, 'Змінена назва');
+  assert.ok(original);
+  assert.equal((await admin('history/999999999/restore', { method: 'POST' })).status, 404);
+  assert.equal((await fetch(`${BASE}/api/admin/history`)).status, 401);
+});
+
+test('переклад і сповіщення без налаштувань відповідають зрозумілою помилкою', async () => {
+  const translate = await admin('translate', { method: 'POST', body: JSON.stringify({ texts: { a: 'привіт' }, to: 'pl' }) });
+  assert.equal(translate.status, 503);
+  assert.equal((await fetch(`${BASE}/api/admin/translate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 401);
+  assert.equal((await admin('notify/test', { method: 'POST' })).status, 400);
+  const bad = await admin('notify', { method: 'PUT', body: JSON.stringify({ token: 'not-a-token' }) });
+  assert.equal(bad.status, 400);
+  const saved = await admin('notify', { method: 'PUT', body: JSON.stringify({ token: '123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', chatId: '42', orders: true, messages: false }) });
+  const view = (await saved.json()).notify;
+  assert.deepEqual([view.hasToken, view.chatId, view.orders, view.messages], [true, '42', true, false]);
+  assert.equal((await (await admin('state')).text()).includes('123456789:AAAA'), false);
+  await admin('notify', { method: 'PUT', body: JSON.stringify({ clearToken: true }) });
+});
+
+test('власні сторінки відкриваються за адресою /page/назва', async () => {
+  const current = await (await admin('state')).json();
+  const db = current.db;
+  db.pages.custom = [{ id: 'pg-1', slug: 'umovy', title: { uk: 'Умови' }, body: { uk: 'Текст сторінки' }, published: true, inNav: true }];
+  assert.equal((await admin('db', { method: 'PUT', body: JSON.stringify({ db, rev: current.rev }) })).status, 200);
+  const page = await fetch(`${BASE}/page/umovy`);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /<h1 class="page-title">Умови<\/h1>/);
+  assert.equal((await fetch(`${BASE}/page/nema`)).status, 404);
+  assert.match(await (await fetch(`${BASE}/sitemap.xml`)).text(), /page\/umovy/);
+});
+
 test('вихід завершує сесію', async () => {
   const logout = await fetch(`${BASE}/api/admin/logout`, { method: 'POST', headers: { cookie } });
   assert.match(logout.headers.get('set-cookie') || '', /Max-Age=0/);

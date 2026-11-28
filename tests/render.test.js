@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createCtx, renderPage, renderDocument, queryCatalog } from '../public/assets/js/render.js';
-import { LANGS, CURRENCIES, tr, pick, convert, priceIn, formatMoney } from '../public/assets/js/i18n.js';
+import { LANGS, CURRENCIES, tr, pick, convert, priceIn, formatMoney, setTextOverrides, editableTexts } from '../public/assets/js/i18n.js';
 import { richText, slugify } from '../public/assets/js/util.js';
 
 const db = JSON.parse(fs.readFileSync(new URL('../data/seed.json', import.meta.url), 'utf8'));
@@ -112,4 +112,45 @@ test('ціни: курс, заокруглення, окрема ціна у в�
 test('адреса сторінки з української назви', () => {
   assert.equal(slugify('Тестовий продукт'), 'testovyi-produkt');
   assert.equal(slugify('  Coral  Boswellia! '), 'coral-boswellia');
+});
+
+test('власні сторінки, оголошення, логотип і перемикачі блоків', () => {
+  const copy = structuredClone(db);
+  copy.pages.custom = [
+    { id: 'pg-1', slug: 'aktsii', title: { uk: 'Акції' }, body: { uk: 'Знижка **10%** на [каталог](/catalog).' }, published: true, inNav: true },
+    { id: 'pg-2', slug: 'chernetka', title: { uk: 'Чернетка' }, body: { uk: 'текст' }, published: false, inNav: true },
+  ];
+  copy.settings.siteName = 'Здоров’я';
+  copy.settings.announcement = { enabled: true, text: { uk: 'Акція тижня' }, url: 'javascript:alert(1)' };
+  copy.home.show = { steps: false };
+  const home = createCtx({ db: copy, route: { name: 'home' } });
+  const html = renderDocument(home, renderPage(home));
+  assert.match(html, /class="logo logo--text">Здоров’я</);
+  assert.match(html, /<p class="announce">Акція тижня<\/p>/, 'небезпечне посилання не стає посиланням');
+  assert.doesNotMatch(html, /section--night/);
+  assert.match(html, /page\/aktsii">Акції</);
+  assert.doesNotMatch(html, /chernetka/);
+  const page = renderPage(createCtx({ db: copy, route: { name: 'custom', slug: 'aktsii' } }));
+  assert.equal(page.status, 200);
+  assert.match(page.main, /<strong>10%<\/strong>/);
+  assert.match(page.main, /<a href="\/catalog">каталог<\/a>/);
+  assert.equal(renderPage(createCtx({ db: copy, route: { name: 'custom', slug: 'chernetka' } })).status, 404);
+});
+
+test('написи з адмінки перекривають стандартні лише для своєї мови', () => {
+  setTextOverrides({ nav__catalog: { uk: 'Магазин', pl: '' } });
+  assert.equal(tr('uk', 'nav.catalog'), 'Магазин');
+  assert.equal(tr('pl', 'nav.catalog'), 'Katalog');
+  setTextOverrides(null);
+  assert.equal(tr('uk', 'nav.catalog'), 'Каталог');
+  const texts = editableTexts();
+  assert.ok(texts.length > 80 && texts.every((item) => typeof item.uk === 'string' && !item.id.includes('.')));
+});
+
+test('текст з адмінки: жирний і посилання без небезпечних адрес', () => {
+  const html = richText('**важливо** [сайт](https://example.com) [зло](javascript:alert(1)) <i>тег</i>');
+  assert.match(html, /<strong>важливо<\/strong>/);
+  assert.match(html, /<a href="https:\/\/example.com" target="_blank" rel="noopener">сайт<\/a>/);
+  assert.doesNotMatch(html, /href="javascript/);
+  assert.doesNotMatch(html, /<i>/);
 });

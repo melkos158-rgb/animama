@@ -58,6 +58,18 @@ export function normalize(value) {
  * Простий текст → HTML. Порожній рядок розділяє абзаци,
  * рядки з «- » на початку стають маркованим списком. Увесь вміст екранується.
  */
+/** Рядок тексту з адмінки: екранується, потім **жирний** і [текст](адреса) стають розміткою. */
+function inline(text) {
+  return esc(text)
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (match, label, href) => {
+      const url = href.replace(/&amp;/g, '&');
+      if (!/^(https?:\/\/|mailto:|tel:|\/)/i.test(url)) return match;
+      const external = /^https?:/i.test(url);
+      return `<a href="${esc(url)}"${external ? ' target="_blank" rel="noopener"' : ''}>${label}</a>`;
+    });
+}
+
 export function richText(text) {
   const blocks = String(text ?? '')
     .replace(/\r\n?/g, '\n')
@@ -71,11 +83,11 @@ export function richText(text) {
     let para = [];
     let items = [];
     const flushPara = () => {
-      if (para.length) html += `<p>${para.map(esc).join('<br>')}</p>`;
+      if (para.length) html += `<p>${para.map(inline).join('<br>')}</p>`;
       para = [];
     };
     const flushItems = () => {
-      if (items.length) html += `<ul>${items.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>`;
+      if (items.length) html += `<ul>${items.map((item) => `<li>${inline(item)}</li>`).join('')}</ul>`;
       items = [];
     };
     for (const line of lines) {

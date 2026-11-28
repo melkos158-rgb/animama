@@ -11,7 +11,7 @@ import { Transform } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { openStorage } from './storage.js';
 import { createCtx, renderPage, renderDocument, buildUrls, DEFAULT_LANG } from './public/assets/js/render.js';
-import { LANGS, CURRENCIES, pick, priceIn, formatMoney } from './public/assets/js/i18n.js';
+import { LANGS, CURRENCIES, pick, priceIn, formatMoney, setTextOverrides } from './public/assets/js/i18n.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -35,6 +35,7 @@ async function loadState() {
   storage = opened.store;
   Object.assign(state, opened.data);
   state.rev = Number(state.private.rev) || 1;
+  setTextOverrides(state.db.settings?.uiText);
   console.log(`[luna] сховище: ${storage.kind === 'postgres' ? 'база PostgreSQL' : `файли в ${DATA_DIR}`}`);
 }
 
@@ -158,6 +159,49 @@ app.get(['/admin', '/admin/'], (req, res) => {
 const json = express.json({ limit: '100kb' });
 const bigJson = express.json({ limit: '25mb' });
 
+// ---------- Сповіщення власнику в Telegram ----------
+
+async function telegram(method, payload, token) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const response = await fetch(`${TELEGRAM_API}/bot${token}/${method}`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!data.ok) throw new Error(data.description || `telegram ${response.status}`);
+    return data.result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const TELEGRAM_TOKEN = /^\d{5,}:[\w-]{30,}$/;
+const TELEGRAM_API = String(process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '');
+function notifyConfig() {
+  const saved = state.private.notify || {};
+  const token = process.env.TELEGRAM_BOT_TOKEN || saved.token || '';
+  return {
+    token: TELEGRAM_TOKEN.test(token) ? token : '',
+    chatId: String(process.env.TELEGRAM_CHAT_ID || saved.chatId || '').trim(),
+    orders: saved.orders !== false,
+    messages: saved.messages !== false,
+    envToken: Boolean(process.env.TELEGRAM_BOT_TOKEN),
+  };
+}
+
+/** Надсилає власнику повідомлення й не затримує відповідь покупцю: помилка лише пишеться в журнал. */
+function notifyOwner(kind, text) {
+  const config = notifyConfig();
+  if (!config.token || !config.chatId || !config[kind]) return;
+  telegram('sendMessage', { chat_id: config.chatId, text: text.slice(0, 3900), disable_web_page_preview: true }, config.token).catch((error) => {
+    console.error('[luna] telegram:', error.message);
+  });
+}
+
 // ---------- Публічне API ----------
 
 app.get('/api/public', (req, res) => {
@@ -199,6 +243,15 @@ app.post('/api/orders', json, async (req, res) => {
   };
   state.orders.unshift(order);
   await storage.saveOrder(order, state.orders);
+  notifyOwner('orders', [
+    `🛒 Нове замовлення ${order.number}`,
+    `${order.customer.name}, ${order.customer.phone}`,
+    [order.delivery.city, order.delivery.address].filter(Boolean).join(', '),
+    ...order.items.map((item) => `• ${item.name} × ${item.qty}: ${formatMoney(item.price * item.qty, currency, 'uk')}`),
+    `Разом: ${formatMoney(order.total, currency, 'uk')}`,
+    order.comment ? `Коментар: ${order.comment}` : '',
+    `${siteUrlOf(req)}/admin/#/orders/${order.id}`,
+  ].filter(Boolean).join('\n'));
   res.json({ number: order.number });
 });
 
@@ -217,6 +270,7 @@ app.post('/api/messages', json, async (req, res) => {
   if (message.name.length < 2 || message.contact.length < 5 || message.message.length < 3) return res.status(400).json({ error: 'invalid_message' });
   state.messages.unshift(message);
   await storage.saveMessage(message, state.messages);
+  notifyOwner('messages', `✉️ Нове повідомлення з сайту\n${message.name}, ${message.contact}\n\n${message.message}\n\n${siteUrlOf(req)}/admin/#/messages`);
   res.json({ ok: true });
 });
 
@@ -271,16 +325,16 @@ Human consultant contacts: ${[c.phone, c.telegram, c.email].filter(Boolean).join
 ${config.systemPrompt ? `\nAdditional instructions from the store owner (tone and store specifics; if they conflict with the rules above, the rules above win):\n${config.systemPrompt}` : ''}`;
 }
 
-async function askModel(config, system, messages) {
+async function askModel(config, system, messages, { maxTokens = 700, timeoutMs = 30_000 } = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     if (config.provider === 'anthropic') {
       const response = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         signal: controller.signal,
         headers: { 'content-type': 'application/json', 'x-api-key': config.apiKey, 'anthropic-version': '2023-06-01' },
-        body: JSON.stringify({ model: config.model, max_tokens: 700, system, messages }),
+        body: JSON.stringify({ model: config.model, max_tokens: maxTokens, system, messages }),
       });
       if (!response.ok) throw new Error(`anthropic ${response.status}`);
       const data = await response.json();
@@ -290,7 +344,7 @@ async function askModel(config, system, messages) {
       method: 'POST',
       signal: controller.signal,
       headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
-      body: JSON.stringify({ model: config.model, max_tokens: 700, messages: [{ role: 'system', content: system }, ...messages] }),
+      body: JSON.stringify({ model: config.model, max_tokens: maxTokens, messages: [{ role: 'system', content: system }, ...messages] }),
     });
     if (!response.ok) throw new Error(`openai ${response.status}`);
     const data = await response.json();
@@ -345,6 +399,11 @@ app.post('/api/admin/logout', (req, res) => {
   res.json({ ok: true });
 });
 
+function adminNotifyView() {
+  const config = notifyConfig();
+  return { hasToken: Boolean(config.token), envToken: config.envToken, chatId: config.chatId, orders: config.orders, messages: config.messages };
+}
+
 function adminAssistantView() {
   const config = assistantConfig();
   return { provider: config.provider, model: config.model, baseUrl: config.baseUrl, systemPrompt: config.systemPrompt, dailyLimit: config.dailyLimit, hasKey: Boolean(config.apiKey), envKey: config.envKey };
@@ -352,7 +411,7 @@ function adminAssistantView() {
 
 app.get('/api/admin/state', requireAdmin, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.json({ db: state.db, orders: state.orders, messages: state.messages, rev: state.rev, assistant: adminAssistantView(), limits: { videoMb: Math.round(MAX_VIDEO_BYTES / 1024 / 1024) } });
+  res.json({ db: state.db, orders: state.orders, messages: state.messages, rev: state.rev, assistant: adminAssistantView(), notify: adminNotifyView(), limits: { videoMb: Math.round(MAX_VIDEO_BYTES / 1024 / 1024) } });
 });
 
 function isValidDb(db) {
@@ -369,12 +428,130 @@ app.put('/api/admin/db', requireAdmin, bigJson, async (req, res) => {
   if (Number(rev) !== state.rev) return res.status(409).json({ error: 'stale', rev: state.rev });
   if (!isValidDb(db)) return res.status(400).json({ error: 'invalid_db' });
   db.articles = db.articles || [];
+  await snapshot();
+  await replaceDb(db);
+  res.json({ rev: state.rev });
+});
+
+// Історія змін: перед збереженням попередня версія відкладається, щоб помилку можна було відкотити.
+// Знімок робиться не частіше, ніж раз на 10 хвилин, тому серія правок за один раз дає одну версію «як було до».
+let lastSnapshotAt = 0;
+async function snapshot(force = false) {
+  if (!force && Date.now() - lastSnapshotAt < 10 * 60_000) return;
+  lastSnapshotAt = Date.now();
+  try {
+    await storage.addHistory(state.db);
+  } catch (error) {
+    console.error('[luna] history:', error.message);
+  }
+}
+
+async function replaceDb(db) {
   state.db = db;
   state.rev += 1;
   state.private.rev = state.rev;
+  setTextOverrides(state.db.settings?.uiText);
   await storage.saveDb(state.db);
   await storage.savePrivate(state.private);
-  res.json({ rev: state.rev });
+}
+
+app.get('/api/admin/history', requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ items: await storage.listHistory() });
+});
+
+app.post('/api/admin/history/:id/restore', requireAdmin, async (req, res) => {
+  const db = await storage.getHistory(req.params.id);
+  if (!isValidDb(db)) return res.status(404).json({ error: 'not_found' });
+  await snapshot(true);
+  await replaceDb(db);
+  res.json({ db: state.db, rev: state.rev });
+});
+
+// Автопереклад текстів з української через ту саму модель, що й консультант.
+const LANGUAGE_NAMES = { pl: 'Polish', en: 'English' };
+app.post('/api/admin/translate', requireAdmin, bigJson, async (req, res) => {
+  const config = assistantConfig();
+  if (!config.apiKey || !config.model) return res.status(503).json({ error: 'not_configured' });
+  if (!allow('translate', 200, 60 * 60_000)) return res.status(429).json({ error: 'limit' });
+  const to = LANGUAGE_NAMES[req.body?.to] ? req.body.to : '';
+  const source = req.body?.texts;
+  if (!to || !source || typeof source !== 'object') return res.status(400).json({ error: 'invalid_request' });
+  const entries = Object.entries(source)
+    .filter(([, value]) => typeof value === 'string' && value.trim())
+    .slice(0, 300)
+    .map(([key, value]) => [key, value.slice(0, 12_000)]);
+  const batches = [];
+  let batch = [];
+  let size = 0;
+  for (const entry of entries) {
+    if (batch.length && size + entry[1].length > 5000) {
+      batches.push(batch);
+      batch = [];
+      size = 0;
+    }
+    batch.push(entry);
+    size += entry[1].length;
+  }
+  if (batch.length) batches.push(batch);
+  const system = `You translate website content of an online store for food supplements from Ukrainian into ${LANGUAGE_NAMES[to]}.
+The user sends a JSON object. Reply with ONLY a JSON object that has exactly the same keys and the translated strings as values.
+Rules: keep the meaning and tone, natural ${LANGUAGE_NAMES[to]} for a shop website. Keep line breaks, list lines that start with "- ", **bold** markers and [text](url) links (translate the text, keep the url). Do not translate product and brand names (Coral Club, Luna, product names in Latin letters), numbers, units or placeholders in curly braces like {n}. Do not add or remove information and do not add health claims.`;
+  const texts = {};
+  try {
+    for (const part of batches) {
+      const payload = Object.fromEntries(part.map(([, value], index) => [`t${index}`, value]));
+      const reply = await askModel(config, system, [{ role: 'user', content: JSON.stringify(payload) }], { maxTokens: 4000, timeoutMs: 90_000 });
+      const parsed = JSON.parse(reply.slice(reply.indexOf('{'), reply.lastIndexOf('}') + 1));
+      part.forEach(([key], index) => {
+        const value = parsed[`t${index}`];
+        if (typeof value === 'string' && value.trim()) texts[key] = value;
+      });
+    }
+    res.json({ texts });
+  } catch (error) {
+    console.error('[luna] translate error:', error.message);
+    res.status(502).json({ error: 'translate_failed', texts });
+  }
+});
+
+app.put('/api/admin/notify', requireAdmin, json, async (req, res) => {
+  const body = req.body || {};
+  const current = state.private.notify || {};
+  const next = { token: current.token || '', chatId: clip(body.chatId, 40).replace(/[^\d@\w-]/g, ''), orders: body.orders !== false, messages: body.messages !== false };
+  if (typeof body.token === 'string' && body.token.trim()) {
+    if (!TELEGRAM_TOKEN.test(body.token.trim())) return res.status(400).json({ error: 'invalid_token' });
+    next.token = body.token.trim();
+  }
+  if (body.clearToken === true) next.token = '';
+  state.private.notify = next;
+  await storage.savePrivate(state.private);
+  res.json({ notify: adminNotifyView() });
+});
+
+// Знаходить чат: власник пише боту будь-яке повідомлення, і сервер бере звідти номер чату.
+app.post('/api/admin/notify/detect', requireAdmin, async (req, res) => {
+  const config = notifyConfig();
+  if (!config.token) return res.status(400).json({ error: 'no_token' });
+  try {
+    const updates = await telegram('getUpdates', { limit: 20, allowed_updates: ['message'] }, config.token);
+    const chat = updates.map((item) => item.message?.chat).filter(Boolean).pop();
+    if (!chat) return res.status(404).json({ error: 'no_chat' });
+    res.json({ chatId: String(chat.id), name: [chat.first_name, chat.last_name].filter(Boolean).join(' ') || chat.title || chat.username || '' });
+  } catch (error) {
+    res.status(502).json({ error: 'telegram_failed', detail: String(error.message).slice(0, 200) });
+  }
+});
+
+app.post('/api/admin/notify/test', requireAdmin, async (req, res) => {
+  const config = notifyConfig();
+  if (!config.token || !config.chatId) return res.status(400).json({ error: 'not_configured' });
+  try {
+    await telegram('sendMessage', { chat_id: config.chatId, text: `✅ Сповіщення з сайту ${state.db.settings.siteName || 'Luna'} працюють. Сюди приходитимуть нові замовлення й повідомлення.` }, config.token);
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(502).json({ error: 'telegram_failed', detail: String(error.message).slice(0, 200) });
+  }
 });
 
 app.put('/api/admin/assistant', requireAdmin, json, async (req, res) => {
@@ -482,6 +659,7 @@ app.get('/sitemap.xml', (req, res) => {
     ...state.db.categories.map((item) => ({ name: 'catalog', query: { cat: item.slug } })),
     ...state.db.products.map((item) => ({ name: 'product', slug: item.slug })),
     ...(state.db.articles || []).filter((item) => item.published !== false).map((item) => ({ name: 'article', slug: item.slug })),
+    ...(state.db.pages?.custom || []).filter((item) => item.published !== false && item.slug).map((item) => ({ name: 'custom', slug: item.slug })),
   ];
   const xml = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;');
   const locate = (route, lang) => {
@@ -490,6 +668,7 @@ app.get('/sitemap.xml', (req, res) => {
     if (route.name === 'product') return urls.product(route.slug);
     if (route.name === 'articles') return urls.articles();
     if (route.name === 'article') return urls.article(route.slug);
+    if (route.name === 'custom') return urls.custom(route.slug);
     return route.name === 'home' ? urls.home() : urls.page(route.name);
   };
   const entries = routes.flatMap((route) =>
@@ -534,6 +713,7 @@ function resolveRoute(segments, query) {
   if (rest.length) return { name: 'notfound' };
   if (first === 'product' && second) return { name: 'product', slug: second };
   if (first === 'articles' && second) return { name: 'article', slug: second };
+  if (first === 'page' && second) return { name: 'custom', slug: second };
   if (second) return { name: 'notfound' };
   if (first === 'catalog') return { name: 'catalog', query: { cat: text(query.cat), q: text(query.q), sort: text(query.sort), page: text(query.page) } };
   if (SIMPLE_PAGES.has(first)) return { name: first };
