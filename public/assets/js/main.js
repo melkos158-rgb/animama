@@ -1,6 +1,6 @@
 // Клієнтська частина вітрини: кошик, пошук, валюта, тема, форми, чат-консультант.
 import { themeCss, themeFontFiles } from './theme.js';
-import { createCtx, renderPage, renderShell, renderCartView, renderOrderSuccess, renderSearchResults } from './render.js';
+import { createCtx, renderPage, renderShell, renderCartView, renderOrderSuccess, renderSearchResults, productCard } from './render.js';
 import { MODE, BASE, loadPublicDb, submitOrder, submitMessage, askAssistant, demoActive } from './data.js';
 import { tr, pick, priceIn, formatMoney, CURRENCIES, CURRENCY_SIGNS, setTextOverrides } from './i18n.js';
 import { esc } from './util.js';
@@ -59,10 +59,20 @@ function makeCtx(route = currentRoute()) {
   return createCtx({ mode: MODE, base: BASE, lang, db, currency, route });
 }
 
+let dbLoading = null;
 async function ensureDb() {
   if (!db) {
-    db = await loadPublicDb();
-    setTextOverrides(db.settings?.uiText);
+    // Один запит на всіх, хто чекає дані одночасно (сторінка й перегляд з адмінки).
+    dbLoading ||= loadPublicDb();
+    try {
+      const loaded = await dbLoading;
+      if (!db) {
+        db = loaded;
+        setTextOverrides(db.settings?.uiText);
+      }
+    } finally {
+      dbLoading = null;
+    }
   }
   return db;
 }
@@ -779,7 +789,12 @@ function restoreContactDraft() {
 function initDesignPreview() {
   if (window.parent === window) return;
   window.addEventListener('message', (event) => {
-    if (event.origin !== location.origin || event.data?.type !== 'luna:design') return;
+    if (event.origin !== location.origin) return;
+    if (event.data?.type === 'luna:product') {
+      showProductPreview(event.data);
+      return;
+    }
+    if (event.data?.type !== 'luna:design') return;
     const design = event.data.design;
     let style = $('#luna-theme');
     if (!style) {
@@ -802,6 +817,95 @@ function initDesignPreview() {
     }
   });
   window.parent.postMessage({ type: 'luna:preview-ready' }, location.origin);
+}
+
+/**
+ * Перегляд товару з адмінки: чернетка з форми показується як картка в каталозі або як сторінка товару,
+ * ще до збереження. Дані нікуди не записуються, натискання в перегляді вимкнені.
+ */
+const preview = { data: null, loading: false, view: '', shellLang: lang, locked: false };
+
+/** Оновлює лише те, що змінилось: фото й відео не блимають, поки власник набирає текст. */
+function morph(from, to) {
+  if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName) {
+    from.replaceWith(to);
+    return;
+  }
+  if (from.nodeType !== Node.ELEMENT_NODE) {
+    if (from.nodeValue !== to.nodeValue) from.nodeValue = to.nodeValue;
+    return;
+  }
+  for (const { name } of Array.from(from.attributes)) if (!to.hasAttribute(name)) from.removeAttribute(name);
+  for (const { name, value } of Array.from(to.attributes)) if (from.getAttribute(name) !== value) from.setAttribute(name, value);
+  morphChildren(from, to);
+}
+function morphChildren(from, to) {
+  const next = Array.from(to.childNodes);
+  const prev = Array.from(from.childNodes);
+  next.forEach((node, index) => {
+    if (prev[index]) morph(prev[index], node);
+    else from.append(node);
+  });
+  for (const extra of prev.slice(next.length)) extra.remove();
+}
+
+async function showProductPreview(data) {
+  if (!data.product || typeof data.product !== 'object') return;
+  preview.data = data;
+  if (preview.loading) return;
+  preview.loading = true;
+  try {
+    await ensureDb();
+  } catch {
+    return;
+  } finally {
+    preview.loading = false;
+  }
+  renderProductPreview(preview.data);
+}
+
+function renderProductPreview({ product, view, lang: wanted }) {
+  const previewLang = ['uk', 'pl', 'en'].includes(wanted) ? wanted : lang;
+  const draft = { ...product, slug: product.slug || 'preview', name: product.name || '…' };
+  const index = db.products.findIndex((item) => item.id === draft.id);
+  if (index >= 0) db.products[index] = draft;
+  else db.products.push(draft);
+  if (!preview.locked) {
+    preview.locked = true;
+    html.classList.add('is-preview', view === 'card' ? 'is-preview-card' : 'is-preview-page');
+    document.addEventListener('click', (event) => {
+      if (event.target.closest?.('[data-gallery-thumb]')) return;
+      event.preventDefault();
+      event.stopPropagation();
+    }, true);
+    document.addEventListener('submit', (event) => event.preventDefault(), true);
+    if (view === 'card') document.body.inert = true;
+  }
+  const ctx = createCtx({ mode: MODE, base: BASE, lang: previewLang, db, currency, route: { name: 'product', slug: draft.slug } });
+  if (view !== 'card' && preview.shellLang !== previewLang) {
+    preview.shellLang = previewLang;
+    for (const [name, markup] of Object.entries(renderShell(ctx))) {
+      const host = $(`[data-shell="${name}"]`);
+      if (host) host.innerHTML = markup;
+    }
+    updateCartBadge();
+    syncThemeButton();
+  }
+  const markup = view === 'card' ? `<div class="preview-card"><div class="product-grid">${productCard(ctx, draft)}</div></div>` : renderPage(ctx).main;
+  const main = $('#main');
+  if (preview.view === view) {
+    const next = document.createElement('template');
+    next.innerHTML = markup;
+    morphChildren(main, next.content);
+  } else {
+    preview.view = view;
+    main.innerHTML = markup;
+    window.scrollTo(0, 0);
+  }
+  const measured = view === 'card' ? main.firstElementChild : main;
+  const report = () => window.parent.postMessage({ type: 'luna:preview-size', view, height: Math.ceil(measured.getBoundingClientRect().height) }, location.origin);
+  report();
+  for (const image of main.querySelectorAll('img')) if (!image.complete) image.addEventListener('load', report, { once: true });
 }
 
 // ---------- Поява секцій під час прокручування ----------
@@ -847,6 +951,8 @@ async function start() {
   } catch {
     return;
   }
+  // Сторінку вже зайняв перегляд товару з адмінки: звичайний вміст не повертаємо.
+  if (preview.view) return;
   if (MODE === 'static') {
     const route = currentRoute();
     const dynamic = pageName === 'product' || pageName === 'article' || (pageName === 'catalog' && location.search.length > 1);

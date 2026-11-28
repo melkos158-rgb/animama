@@ -2,6 +2,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -78,6 +79,8 @@ test('вхід, сесія та захист від чужих запитів', 
   assert.match(setCookie, /HttpOnly/);
   assert.match(setCookie, /SameSite=Strict/);
   cookie = setCookie.split(';')[0];
+  // Адмінка порівнює цю версію зі своєю і пропонує оновити сторінку після нового випуску.
+  assert.ok((await (await fetch(`${BASE}/api/admin/session`, { headers: { cookie } })).json()).version);
   assert.equal((await (await fetch(`${BASE}/api/admin/session`, { headers: { cookie } })).json()).authenticated, true);
   // Без службового заголовка зміни не приймаються, навіть із дійсною сесією.
   const noHeader = await fetch(`${BASE}/api/admin/db`, { method: 'PUT', headers: { cookie, 'content-type': 'application/json' }, body: '{}' });
@@ -199,6 +202,78 @@ test('переклад і сповіщення без налаштувань в�
   assert.deepEqual([view.hasToken, view.chatId, view.orders, view.messages], [true, '42', true, false]);
   assert.equal((await (await admin('state')).text()).includes('123456789:AAAA'), false);
   await admin('notify', { method: 'PUT', body: JSON.stringify({ clearToken: true }) });
+});
+
+test('студійне фото: знімки йдуть до сервісу зображень, готове фото зберігається на сайті', async () => {
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64)]);
+  const photo = `data:image/png;base64,${png.toString('base64')}`;
+  // Без ключа OpenAI студія пояснює, що її не налаштовано.
+  assert.equal((await admin('studio', { method: 'POST', body: JSON.stringify({ images: [photo] }) })).status, 503);
+  assert.equal((await fetch(`${BASE}/api/admin/studio`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 401);
+
+  // Імітація сервісу зображень: перша модель «недоступна», запасна повертає картинку.
+  const seen = [];
+  const service = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('latin1');
+      const model = /name="model"\r\n\r\n([^\r]+)/.exec(body)?.[1] || '';
+      seen.push({ url: req.url, auth: req.headers.authorization, type: req.headers['content-type'], model, files: body.split('filename="').length - 1, prompt: /name="prompt"\r\n\r\n([\s\S]*?)\r\n--/.exec(body)?.[1] || '' });
+      res.setHeader('content-type', 'application/json');
+      if (model === 'gpt-image-2.6-sunburst') {
+        res.statusCode = 404;
+        return res.end(JSON.stringify({ error: { message: 'The model does not exist', code: 'model_not_found' } }));
+      }
+      if (model === 'needs-verification') {
+        res.statusCode = 403;
+        return res.end(JSON.stringify({ error: { message: 'Your organization must be verified to use the model' } }));
+      }
+      res.end(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
+    });
+  });
+  await new Promise((resolve) => service.listen(0, '127.0.0.1', resolve));
+  const serviceUrl = `http://127.0.0.1:${service.address().port}/v1`;
+  const configure = (imageModel) => admin('assistant', { method: 'PUT', body: JSON.stringify({ provider: 'openai', model: 'chat-model', baseUrl: serviceUrl, apiKey: 'sk-image-secret', imageModel, imageQuality: 'high' }) });
+  const finish = async (id) => {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const job = await (await admin(`studio/${id}`)).json();
+      if (job.status !== 'working') return job;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error('Студійне фото не завершилось');
+  };
+  try {
+    const view = (await (await configure('')).json()).assistant;
+    assert.deepEqual([view.imageReady, view.imageModel, view.imageModelDefault, view.imageQuality], [true, '', 'gpt-image-2.6-sunburst', 'high']);
+    assert.equal((await admin('studio', { method: 'POST', body: JSON.stringify({ images: ['data:image/png;base64,AAAA'] }) })).status, 400);
+
+    const started = await admin('studio', { method: 'POST', body: JSON.stringify({ images: [photo, photo], background: 'white' }) });
+    assert.equal(started.status, 202);
+    const done = await finish((await started.json()).id);
+    assert.equal(done.status, 'done');
+    assert.match(done.url, /^uploads\/[\w-]+-studio-[\w]+\.png$/);
+    assert.equal((await fetch(`${BASE}/${done.url}`)).status, 200);
+    assert.deepEqual(seen.map((call) => call.model), ['gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst']);
+    const call = seen[1];
+    assert.equal(call.url, '/v1/images/edits');
+    assert.equal(call.auth, 'Bearer sk-image-secret');
+    assert.match(call.type, /^multipart\/form-data/);
+    assert.equal(call.files, 2);
+    assert.match(call.prompt, /pure white studio background/);
+    assert.match(call.prompt, /every word, letter and number on the label/);
+
+    // Відмова сервісу повертається як зрозуміла причина, без повторних платних спроб.
+    seen.length = 0;
+    await configure('needs-verification');
+    const refused = await finish((await (await admin('studio', { method: 'POST', body: JSON.stringify({ images: [photo] }) })).json()).id);
+    assert.deepEqual([refused.status, refused.reason, seen.length], ['failed', 'verify', 1]);
+    assert.equal((await admin('studio/nope')).status, 404);
+    assert.equal((await (await admin('state')).text()).includes('sk-image-secret'), false);
+  } finally {
+    await admin('assistant', { method: 'PUT', body: JSON.stringify({ provider: 'anthropic', model: 'test-model', baseUrl: '', imageModel: '', clearKey: true }) });
+    service.close();
+  }
 });
 
 test('власні сторінки відкриваються за адресою /page/назва', async () => {

@@ -5,7 +5,7 @@ import { icon } from '../icons.js';
 import { logo } from '../brand.js';
 import { FONTS, DEFAULT_DESIGN, normalizeDesign } from '../theme.js';
 import { pick, formatMoney, CURRENCIES, LANG_NAMES, editableTexts } from '../i18n.js';
-import { store, IS_DEMO, DEMO_PASSWORD, $, $$, toast, errorToast, confirmDialog, initTooltips, busy, mountForm, mountList, getPath, setPath } from './core.js';
+import { store, IS_DEMO, DEMO_PASSWORD, $, $$, toast, errorToast, confirmDialog, initTooltips, busy, mountForm, mountList, getPath, setPath, prepareImage, blobToDataUrl } from './core.js';
 
 const app = $('#app');
 let state = null;
@@ -247,6 +247,260 @@ function uniqueSlug(list, id) {
   return (value) => (list.some((item) => item.slug === value && item.id !== id) ? 'Така адреса вже зайнята. Змініть її, наприклад додайте цифру.' : '');
 }
 
+// ---------- Студійне фото (блок у формі товару) ----------
+
+const STUDIO_BACKGROUNDS = [
+  ['catalog', 'Блакитний, як у каталозі'],
+  ['site', 'У кольорах сайту'],
+  ['white', 'Білий'],
+  ['beige', 'Теплий бежевий'],
+  ['grey', 'Світло-сірий'],
+  ['dark', 'Темно-синій'],
+];
+const STUDIO_ERRORS = {
+  key: 'OpenAI не прийняв ключ. Перевірте ключ у розділі «ШІ-консультант».',
+  verify: 'OpenAI просить підтвердити організацію, перш ніж дозволити моделі зображень. Відкрийте platform.openai.com → Settings → Organization → General і натисніть Verify Organization. Доступ з’являється приблизно за 15 хвилин.',
+  balance: 'На балансі OpenAI закінчились кошти. Поповніть баланс у кабінеті OpenAI і спробуйте ще раз.',
+  blocked: 'OpenAI відхилив ці знімки через свої правила безпеки. Спробуйте інші фото товару.',
+  model: 'Модель зображень недоступна для цього ключа. У розділі «ШІ-консультант» очистіть поле «Модель для фото» або вкажіть іншу.',
+  busy: 'OpenAI зараз перевантажений. Спробуйте ще раз за хвилину.',
+  access: 'OpenAI не дозволив цю дію для ключа. Перевірте права ключа в кабінеті OpenAI.',
+  upstream: 'В OpenAI стався збій. Спробуйте ще раз за хвилину.',
+  timeout: 'OpenAI не відповів за чотири хвилини. Спробуйте ще раз.',
+  network: 'Сервер не зміг зв’язатися з OpenAI. Спробуйте ще раз за хвилину.',
+  lost: 'Сервер перезапустився, поки фото готувалося. Спробуйте ще раз.',
+  unknown: 'Не вдалося зробити фото. Спробуйте ще раз або виберіть інші знімки.',
+};
+
+function studioMessage(error) {
+  if (error?.demo) return 'У демо-версії студійні фото недоступні. Вони працюють на сайті, підключеному до сервера.';
+  const code = error?.body?.error;
+  if (code === 'not_configured') return 'Спершу підключіть ключ OpenAI в розділі «ШІ-консультант»: сервіс «OpenAI або сумісний» і ключ API.';
+  if (code === 'limit') return `Сьогодні вже зроблено ${error.body.limit} студійних фото, це денний ліміт. Продовжити можна завтра.`;
+  if (code === 'busy') return 'Два фото вже готуються. Дочекайтесь результату і спробуйте ще раз.';
+  if (code === 'hour_limit') return 'Забагато спроб за годину. Спробуйте трохи пізніше.';
+  if (code === 'no_images' || error?.status === 413) return 'Не вдалося прочитати знімки. Спробуйте фото у форматі JPG або PNG.';
+  if (error?.status === 401) return 'Сесія завершилась. Оновіть сторінку й увійдіть знову.';
+  if (error?.status && !error.reason) return 'Не вдалося надіслати знімки на сервер. Перевірте з’єднання і спробуйте ще раз.';
+  return STUDIO_ERRORS[error?.reason] || STUDIO_ERRORS.unknown;
+}
+
+/** З кількох знімків товару нейронка робить студійне фото. Стан живе тут і не губиться, коли форма перемальовується. */
+function studioField() {
+  const MAX = 4;
+  const view = { photos: [], background: 'catalog', busy: false, startedAt: 0, result: '', applied: '', error: '', detail: '' };
+  try {
+    const saved = localStorage.getItem('luna:admin:studio-bg');
+    if (STUDIO_BACKGROUNDS.some(([key]) => key === saved)) view.background = saved;
+  } catch {
+    /* сховище недоступне: лишається стандартний фон */
+  }
+  const ready = !IS_DEMO && Boolean(state.assistant?.imageReady);
+  let slot = null;
+  let form = null;
+  let ticker = 0;
+  const elapsed = () => {
+    const seconds = Math.max(0, Math.round((Date.now() - view.startedAt) / 1000));
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  };
+  const src = (path) => (/^(data:|blob:|https?:)/i.test(path) ? path : `../${path.replace(/^\/+/, '')}`);
+
+  function html() {
+    const count = view.photos.length;
+    const setup = IS_DEMO
+      ? '<p class="banner banner--warn">У демо-версії студійні фото недоступні. Вони працюють на сайті, підключеному до сервера.</p>'
+      : ready
+        ? ''
+        : '<p class="banner banner--warn"><span>Щоб робити студійні фото, підключіть ключ OpenAI.</span><a class="btn btn--outline" href="#/assistant">Відкрити «ШІ-консультант»</a></p>';
+    const photos = count
+      ? `<ul class="studio__photos" aria-label="Вибрані знімки">${view.photos
+          .map((photo, index) => `<li class="studio__photo"><img src="${esc(photo.url)}" alt="Знімок ${index + 1}"><button type="button" class="icon-btn studio__remove" data-studio-remove="${index}" aria-label="Прибрати знімок ${index + 1}" data-tip="Прибрати знімок">${icon('x', { size: 18 })}</button></li>`)
+          .join('')}</ul>`
+      : '';
+    const pick = count < MAX && !view.busy ? `<button type="button" class="btn btn--outline" data-studio-pick>${icon('upload', { size: 18 })}<span>${count ? 'Додати ще знімок' : 'Вибрати знімки товару'}</span></button>` : '';
+    const controls = count && !view.busy
+      ? `<div class="studio__controls">
+          <div class="field studio__bg"><label for="studio-bg">Фон студійного фото</label><select id="studio-bg" data-studio-bg>${STUDIO_BACKGROUNDS.map(([key, label]) => `<option value="${key}"${key === view.background ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select></div>
+          <button type="button" class="btn btn--primary" data-studio-run>${icon('sparkles', { size: 18 })}<span>${view.result ? 'Зробити інший варіант' : 'Зробити студійне фото'}</span></button>
+        </div>
+        <p class="field__hint">Одне фото коштує кілька центів з балансу OpenAI.</p>`
+      : '';
+    const work = view.busy
+      ? `<div class="studio__work" role="status"><div class="studio__shot studio__shot--wait" aria-hidden="true">${icon('sparkles', { size: 28 })}</div><div><p><strong>Нейронка розглядає знімки й робить студійне фото.</strong></p><p class="field__hint">Зазвичай це до двох хвилин. Форму можна заповнювати далі. Минуло <span data-studio-time>${elapsed()}</span></p></div></div>`
+      : '';
+    const result = view.result && !view.busy
+      ? `<div class="studio__result">
+          <img class="studio__shot" src="${esc(src(view.result))}" alt="Готове студійне фото">
+          <div class="studio__done">
+            ${view.applied ? `<p class="studio__ok" role="status">${icon('check-circle', { size: 18 })}<span>${view.applied === 'main' ? 'Поставлено головним фото.' : 'Додано до додаткових фото.'} Натисніть «Зберегти зміни».</span></p>` : ''}
+            <div class="media__actions">
+              ${view.applied === 'main' ? '' : `<button type="button" class="btn btn--outline" data-studio-apply="main">${icon('image', { size: 18 })}<span>Поставити головним фото</span></button>`}
+              ${view.applied === 'extra' ? '' : '<button type="button" class="btn btn--text" data-studio-apply="extra">Додати до додаткових фото</button>'}
+            </div>
+            <p class="field__hint">Звірте написи на упаковці зі справжніми: нейронка інколи змінює дрібний текст. Якщо щось не так, зробіть інший варіант.</p>
+          </div>
+        </div>`
+      : '';
+    const error = view.error
+      ? `<div class="banner banner--error" role="alert"><span>${esc(view.error)}</span>${view.detail ? '<button type="button" class="btn btn--text" data-studio-copy>Скопіювати деталі</button>' : ''}</div>`
+      : '';
+    return `<div class="studio">
+      <div class="studio__head">
+        <span class="studio__icon" aria-hidden="true">${icon('sparkles', { size: 20 })}</span>
+        <div><h3 class="studio__title">Студійне фото з ваших знімків</h3><p class="field__hint">Сфотографуйте товар телефоном з одного-чотирьох боків: спереду, збоку, етикетку зблизька. Нейронка прибере фон і зробить знімок, як у каталозі.</p></div>
+      </div>
+      ${setup}
+      ${photos}
+      ${pick ? `<div>${pick}</div>` : ''}
+      <input type="file" accept="image/jpeg,image/png,image/webp" multiple hidden data-studio-input aria-label="Знімки товару">
+      ${controls}
+      ${work}
+      ${error}
+      ${result}
+    </div>`;
+  }
+
+  function paint() {
+    if (slot?.isConnected) slot.innerHTML = html();
+  }
+
+  function apply(kind) {
+    const url = view.result;
+    if (!url || !form) return;
+    if (kind === 'main') {
+      const previous = form.draft().image;
+      view.applied = 'main';
+      form.update((draft) => {
+        draft.image = url;
+      });
+      if (previous && previous !== url) {
+        toast('Головне фото замінено студійним', {
+          action: 'Повернути попереднє',
+          timeout: 9000,
+          onAction: () => {
+            if (!slot?.isConnected) return;
+            view.applied = '';
+            form.update((draft) => {
+              draft.image = previous;
+            });
+          },
+        });
+      }
+    } else {
+      const list = (form.draft().images || []).filter((item) => item && item.src);
+      if (list.length >= 8) {
+        toast('У товару вже вісім додаткових фото. Приберіть одне, щоб додати це.', { type: 'error' });
+        return;
+      }
+      view.applied = 'extra';
+      form.update((draft) => {
+        draft.images = [...list, { src: url }];
+      });
+    }
+  }
+
+  async function run() {
+    if (view.busy) return;
+    if (IS_DEMO || !ready) {
+      view.error = studioMessage(IS_DEMO ? { demo: true } : { body: { error: 'not_configured' } });
+      view.detail = '';
+      paint();
+      return;
+    }
+    Object.assign(view, { busy: true, startedAt: Date.now(), error: '', detail: '', applied: '' });
+    paint();
+    clearInterval(ticker);
+    ticker = setInterval(() => {
+      const node = slot?.isConnected ? $('[data-studio-time]', slot) : null;
+      if (node) node.textContent = elapsed();
+    }, 1000);
+    try {
+      const images = [];
+      for (const photo of view.photos) images.push(await blobToDataUrl(await prepareImage(photo.file, 1536, 0.9)));
+      const job = await store.studio({ images, background: view.background });
+      view.result = job.url;
+      // У товару ще немає головного фото: студійне одразу стає ним, щоб не робити зайвого кроку.
+      if (form && slot?.isConnected && !form.draft().image) {
+        view.busy = false;
+        apply('main');
+        toast('Студійне фото готове й поставлене головним. Натисніть «Зберегти зміни».', { timeout: 8000 });
+      } else {
+        toast('Студійне фото готове');
+      }
+    } catch (error) {
+      view.error = studioMessage(error);
+      view.detail = error?.demo ? '' : JSON.stringify({ reason: error?.reason || error?.body?.error || 'network', code: error?.status || '', detail: error?.detail || '', time: new Date().toISOString() });
+    } finally {
+      clearInterval(ticker);
+      view.busy = false;
+      paint();
+    }
+  }
+
+  async function addFiles(files) {
+    const free = MAX - view.photos.length;
+    const picked = Array.from(files || []).filter((file) => /^image\//.test(file.type));
+    if (!picked.length) return;
+    if (picked.length > free) toast(`Можна додати до ${MAX} знімків. Зайві не додано.`, { type: 'error' });
+    for (const file of picked.slice(0, free)) view.photos.push({ file, url: URL.createObjectURL(file) });
+    view.error = '';
+    paint();
+    $('[data-studio-run]', slot)?.focus();
+  }
+
+  return {
+    custom: 'studio',
+    mount(element, api) {
+      slot = element;
+      form = api;
+      paint();
+      slot.addEventListener('click', async (event) => {
+        const button = event.target.closest('button');
+        if (!button) return;
+        if (button.hasAttribute('data-studio-pick')) $('[data-studio-input]', slot)?.click();
+        else if (button.dataset.studioRemove) {
+          const [removed] = view.photos.splice(Number(button.dataset.studioRemove), 1);
+          if (removed) URL.revokeObjectURL(removed.url);
+          paint();
+          $('[data-studio-pick]', slot)?.focus();
+        } else if (button.hasAttribute('data-studio-run')) run();
+        else if (button.dataset.studioApply) apply(button.dataset.studioApply);
+        else if (button.hasAttribute('data-studio-copy')) {
+          try {
+            await navigator.clipboard.writeText(view.detail);
+            toast('Деталі помилки скопійовано');
+          } catch {
+            toast(view.detail, { type: 'error', timeout: 20000 });
+          }
+        }
+      });
+      slot.addEventListener('change', (event) => {
+        if (event.target.matches('[data-studio-input]')) addFiles(event.target.files);
+        else if (event.target.matches('[data-studio-bg]')) {
+          view.background = event.target.value;
+          try {
+            localStorage.setItem('luna:admin:studio-bg', view.background);
+          } catch {
+            /* вибір діє до перезавантаження сторінки */
+          }
+        }
+      });
+    },
+    dispose() {
+      clearInterval(ticker);
+      for (const photo of view.photos) URL.revokeObjectURL(photo.url);
+    },
+  };
+}
+
+/** Чернетка товару в тому вигляді, у якому її побачить сайт: без порожніх фото й нульових цін. */
+function previewProduct(draft) {
+  const product = clone(draft);
+  for (const code of Object.keys(product.prices || {})) if (!Number(product.prices[code])) delete product.prices[code];
+  product.images = (product.images || []).filter((item) => item && item.src);
+  return product;
+}
+
 function viewProductForm(id) {
   const isNew = id === 'new';
   const existing = state.db.products.find((item) => item.id === id);
@@ -257,7 +511,24 @@ function viewProductForm(id) {
   };
   const cur = base();
   const copyButton = isNew ? '' : `<button type="button" class="btn btn--outline" data-duplicate>${icon('copy', { size: 18 })}<span>Створити копію</span></button><a class="btn btn--outline" href="../product/${esc(existing.slug)}" target="_blank" rel="noopener">${icon('external', { size: 18 })}<span>Відкрити на сайті</span></a>`;
-  const main = setMain(`${head(isNew ? 'Новий товар' : existing.name, isNew ? 'Заповніть назву, ціну й фото. Решту можна додати пізніше.' : 'Зміни з’являться на сайті одразу після збереження.', copyButton, { href: '/products', label: 'Усі товари' })}<div data-form-host></div>`, { narrow: true });
+  const main = setMain(`${head(isNew ? 'Новий товар' : existing.name, isNew ? 'Заповніть назву, ціну й фото. Решту можна додати пізніше.' : 'Зміни з’являться на сайті одразу після збереження.', copyButton, { href: '/products', label: 'Усі товари' })}
+    <div class="pedit">
+      <div class="pedit__form" data-form-host></div>
+      <aside class="pedit__side" aria-label="Перегляд товару на сайті">
+        <button type="button" class="btn btn--outline pedit__toggle" data-pv-toggle aria-expanded="false" aria-controls="pedit-panels">${icon('eye', { size: 18 })}<span>Показати перегляд на сайті</span></button>
+        <div class="pedit__panels" id="pedit-panels" data-pv-panels>
+          <section class="pv pv--card" aria-labelledby="pv-card-title">
+            <div class="pv__head"><h2 class="pv__title" id="pv-card-title">Картка в каталозі</h2></div>
+            <div class="pv__frame pv__frame--card" data-pv-wrap="card"><iframe title="Картка товару в каталозі" data-pv-frame="card" tabindex="-1"></iframe></div>
+          </section>
+          <section class="pv pv--page" aria-labelledby="pv-page-title">
+            <div class="pv__head"><h2 class="pv__title" id="pv-page-title">Сторінка товару</h2><div class="langs" role="group" aria-label="Ширина перегляду"><button type="button" aria-pressed="true" data-pv-width="mobile">Телефон</button><button type="button" aria-pressed="false" data-pv-width="desktop">Комп’ютер</button></div></div>
+            <div class="pv__frame pv__frame--page pv__frame--mobile" data-pv-wrap="page"><iframe title="Сторінка товару на сайті" data-pv-frame="page" tabindex="-1"></iframe></div>
+          </section>
+          <p class="pv__note">Тут видно ще не збережені зміни. Відвідувачі побачать їх після «Зберегти зміни».</p>
+        </div>
+      </aside>
+    </div>`);
   $('[data-duplicate]', main)?.addEventListener('click', async () => {
     const copy = clone(existing);
     copy.id = `p-${uid('').slice(1)}`;
@@ -270,6 +541,92 @@ function viewProductForm(id) {
     await saveDb('Копію створено. Змініть назву й збережіть.').catch(() => {});
     go(`#/products/${copy.id}`);
   });
+
+  // Перегляд: два вікна сайту, яким форма надсилає чернетку товару після кожної зміни.
+  const side = $('.pedit__side', main);
+  const panels = $('[data-pv-panels]', main);
+  const frames = { card: $('[data-pv-frame="card"]', main), page: $('[data-pv-frame="page"]', main) };
+  const wraps = { card: $('[data-pv-wrap="card"]', main), page: $('[data-pv-wrap="page"]', main) };
+  const wide = matchMedia('(min-width: 1280px)');
+  const CARD_WIDTH = 300;
+  let previewDraft = previewProduct(value);
+  let previewLang = 'uk';
+  let pageWidth = 'mobile';
+  let cardHeight = 0;
+  let sendTimer = 0;
+  let loaded = false;
+  const post = (name) => frames[name].contentWindow?.postMessage({ type: 'luna:product', view: name, lang: previewLang, product: previewDraft }, location.origin);
+  const fit = () => {
+    if (!panels.clientWidth) return;
+    // Коли місця на два повні вікна бракує, картка зменшується, щоб сторінка товару лишалась поруч і на видноті.
+    const cardScale = panels.clientWidth >= CARD_WIDTH + 16 + 390 ? 1 : 0.7;
+    wraps.card.style.width = `${CARD_WIDTH * cardScale}px`;
+    wraps.card.style.height = `${Math.max(120, cardHeight) * cardScale}px`;
+    frames.card.style.height = `${Math.max(120, cardHeight)}px`;
+    frames.card.style.transform = cardScale === 1 ? '' : `scale(${cardScale})`;
+    const width = pageWidth === 'desktop' ? 1280 : 390;
+    const scale = Math.min(1, wraps.page.clientWidth / width);
+    frames.page.style.width = `${width}px`;
+    frames.page.style.height = `${wraps.page.clientHeight / scale}px`;
+    frames.page.style.transform = scale === 1 ? '' : `scale(${scale})`;
+  };
+  const observer = new ResizeObserver(fit);
+  observer.observe(panels);
+  observer.observe(wraps.page);
+  const onMessage = (event) => {
+    if (event.origin !== location.origin) return;
+    const name = event.source === frames.card.contentWindow ? 'card' : event.source === frames.page.contentWindow ? 'page' : '';
+    if (!name) return;
+    if (event.data?.type === 'luna:preview-ready') post(name);
+    else if (event.data?.type === 'luna:preview-size') {
+      wraps[name].classList.add('is-ready');
+      if (name === 'card') {
+        cardHeight = Math.min(900, Number(event.data.height) || 0);
+        fit();
+      }
+    }
+  };
+  window.addEventListener('message', onMessage);
+  const load = () => {
+    if (loaded) return;
+    loaded = true;
+    const url = IS_DEMO ? '../cart/?preview=1' : '../cart?preview=1';
+    frames.card.src = url;
+    frames.page.src = url;
+  };
+  const onWide = () => {
+    if (wide.matches) load();
+  };
+  wide.addEventListener('change', onWide);
+  onWide();
+  side.addEventListener('click', (event) => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.hasAttribute('data-pv-toggle')) {
+      const open = !side.classList.contains('is-open');
+      side.classList.toggle('is-open', open);
+      button.setAttribute('aria-expanded', String(open));
+      $('span', button).textContent = open ? 'Сховати перегляд' : 'Показати перегляд на сайті';
+      if (open) {
+        load();
+        fit();
+      }
+    } else if (button.dataset.pvWidth) {
+      pageWidth = button.dataset.pvWidth;
+      wraps.page.classList.toggle('pv__frame--mobile', pageWidth === 'mobile');
+      for (const other of $$('[data-pv-width]', side)) other.setAttribute('aria-pressed', String(other === button));
+      fit();
+    }
+  });
+  const studio = studioField();
+  current.dispose = () => {
+    window.removeEventListener('message', onMessage);
+    wide.removeEventListener('change', onWide);
+    observer.disconnect();
+    clearTimeout(sendTimer);
+    studio.dispose();
+  };
+
   current.form = mountForm($('[data-form-host]', main), {
     id: `product:${id}`,
     title: isNew ? 'Новий товар' : existing.name,
@@ -287,6 +644,7 @@ function viewProductForm(id) {
       { key: 'oldPrice', label: `Стара ціна, ${cur}`, type: 'number', optional: true, half: true, step: '0.01', blankZero: true, hint: 'Якщо більша за ціну, на сайті буде перекреслена.' },
       ...CURRENCIES.filter((code) => code !== cur).map((code) => ({ key: `prices.${code}`, label: `Ціна, ${code}`, type: 'number', optional: true, half: true, step: '0.01', blankZero: true, hint: 'Порожнє поле рахується за курсом.' })),
       { group: 'Фото й відео' },
+      studio,
       { key: 'image', label: 'Головне фото', type: 'image', hint: 'Фото показується повністю, без обрізання. Найкраще виглядає квадратне.' },
       { key: 'images', label: 'Додаткові фото', type: 'list', itemLabel: 'Фото', addLabel: 'Додати фото', max: 8, hint: 'Наприклад, упаковка збоку чи склад на етикетці. На сторінці товару їх можна гортати.', fields: [{ key: 'src', label: 'Фото', type: 'image' }], newItem: () => ({ src: '' }) },
       { key: 'video', label: 'Відео', type: 'video', optional: true, hint: 'Посилання на YouTube або файл MP4/WebM.' },
@@ -301,6 +659,20 @@ function viewProductForm(id) {
       { key: 'badges', label: 'Позначка на фото', type: 'badge', half: true },
       { key: 'sku', label: 'Артикул', type: 'text', optional: true, half: true },
     ],
+    onChange(draft) {
+      // Невелика пауза, щоб перегляд не перемальовувався на кожну літеру.
+      clearTimeout(sendTimer);
+      sendTimer = setTimeout(() => {
+        previewDraft = previewProduct(draft);
+        post('card');
+        post('page');
+      }, 200);
+    },
+    onLang(code) {
+      previewLang = code;
+      post('card');
+      post('page');
+    },
     async onSubmit(draft) {
       for (const code of Object.keys(draft.prices || {})) if (!Number(draft.prices[code])) delete draft.prices[code];
       draft.images = (draft.images || []).filter((item) => item && item.src);
@@ -1035,7 +1407,7 @@ function viewAssistant() {
   current.form = mountForm($('[data-form-host]', main), {
     id: 'assistant',
     title: 'ШІ-консультант',
-    value: { public: clone(state.db.assistant || { enabled: false, greeting: blank(), suggestions: [] }), private: { provider: a.provider || 'anthropic', model: a.model || '', baseUrl: a.baseUrl || '', systemPrompt: a.systemPrompt || '', dailyLimit: a.dailyLimit || 300, apiKey: '' } },
+    value: { public: clone(state.db.assistant || { enabled: false, greeting: blank(), suggestions: [] }), private: { provider: a.provider || 'anthropic', model: a.model || '', baseUrl: a.baseUrl || '', systemPrompt: a.systemPrompt || '', dailyLimit: a.dailyLimit || 300, apiKey: '', imageModel: a.imageModel || '', imageQuality: a.imageQuality || 'medium' } },
     fields: [
       { group: 'Чат на сайті' },
       { key: 'public.enabled', label: 'Показувати чат на сайті', type: 'toggle' },
@@ -1047,6 +1419,9 @@ function viewAssistant() {
       { key: 'private.apiKey', label: 'Ключ API', type: 'password', optional: true, autocomplete: 'off', hint: a.hasKey ? 'Ключ уже збережено. Залиште поле порожнім, щоб не міняти його.' : 'Вставте ключ із кабінету сервісу.' },
       { key: 'private.baseUrl', label: 'Адреса API', type: 'text', optional: true, placeholder: 'https://api.openai.com/v1', hint: 'Потрібна лише для сумісних з OpenAI сервісів.' },
       { key: 'private.dailyLimit', label: 'Ліміт відповідей на добу', type: 'number', half: true, min: 1, hint: 'Захищає від несподіваних витрат.' },
+      { group: 'Студійні фото товарів', hint: IS_DEMO ? 'У демо-версії студійні фото недоступні.' : a.imageReady ? 'Працює з ключем OpenAI. Фото робляться у формі товару, у блоці «Студійне фото з ваших знімків».' : 'Студійні фото робить OpenAI. Виберіть вище сервіс «OpenAI або сумісний» і додайте ключ.' },
+      { key: 'private.imageQuality', label: 'Якість фото', type: 'select', half: true, options: [{ value: 'medium', label: 'Звичайна' }, { value: 'high', label: 'Висока: чіткіші дрібні написи, дорожче' }, { value: 'low', label: 'Чернетка: найдешевше' }] },
+      { key: 'private.imageModel', label: 'Модель для фото', type: 'text', optional: true, half: true, placeholder: a.imageModelDefault || 'gpt-image-2.6-sunburst', hint: 'Залиште порожнім, щоб сайт сам брав найновішу.' },
       { group: 'Інструкції', hint: 'Каталог, ціни, умови доставки й контакти консультант отримує автоматично.' },
       { key: 'private.systemPrompt', label: 'Додаткові інструкції', type: 'textarea', rows: 6, optional: true, placeholder: 'Наприклад: звертайся на «ви», наприкінці пропонуй написати в Telegram.' },
     ],
@@ -1228,6 +1603,8 @@ const HELP = [
   ['Додати або змінити товар', 'Відкрийте «Товари». Щоб додати новий, натисніть «Додати товар». Щоб змінити, натисніть на назву товару. Заповніть поля українською і натисніть «Зберегти зміни». Схожий товар швидше зробити кнопкою «Створити копію».', '/products', 'Відкрити товари'],
   ['Змінити ціну', 'У картці товару змініть поле «Ціна» у злотих. Ціни в гривнях і доларах сайт рахує сам за курсом. Курс оновлюється в розділі «Сайт» → «Магазин і валюти».', '/site/shop', 'Відкрити курси валют'],
   ['Додати фото', 'Натисніть «Завантажити зображення» і виберіть фото з комп’ютера чи телефона. Сайт сам зменшить його. До товару можна додати ще кілька фото в блоці «Додаткові фото».', '/products', 'Відкрити товари'],
+  ['Зробити студійне фото', 'У формі товару знайдіть блок «Студійне фото з ваших знімків». Виберіть від одного до чотирьох знімків товару з телефона, оберіть фон і натисніть «Зробити студійне фото». За хвилину-дві з’явиться готовий знімок: поставте його головним фото і звірте написи на упаковці. Одне фото коштує кілька центів з балансу OpenAI.', '/products', 'Відкрити товари'],
+  ['Побачити товар до збереження', 'Праворуч від форми товару є перегляд: картка в каталозі та сторінка товару. Він змінюється одразу, поки ви пишете. На телефоні перегляд відкриває кнопка «Показати перегляд на сайті». Відвідувачі побачать зміни лише після «Зберегти зміни».', '/products', 'Відкрити товари'],
   ['Перекласти на польську й англійську', 'Пишіть українською. У формі натисніть «Перекласти порожні поля», і переклад з’явиться на вкладках Polski та English. Перегляньте його і збережіть. Якщо змінили український текст, натисніть «Перекласти все заново».', '', ''],
   ['Оформити текст', 'Порожній рядок починає новий абзац. Рядок, що починається з «- », стає пунктом списку. **Жирний текст** пишіть між двома зірочками. Посилання пишіть так: [текст](https://адреса).', '', ''],
   ['Змінити тексти сторінок і контакти', 'У розділі «Сайт» є все: головна сторінка, «Про нас», доставка й оплата, контакти, соцмережі. Назви пунктів меню й написи на кнопках змінюються в «Написи на сайті».', '/site/home', 'Відкрити розділ «Сайт»'],
@@ -1245,6 +1622,25 @@ function viewHelp() {
 
 function viewMissing(title, href, label) {
   setMain(`<div class="frame"><div class="empty"><h1 class="empty__title">${esc(title)}</h1><p>Можливо, запис уже видалили.</p><a class="btn btn--primary" href="#${href}">${esc(label)}</a></div></div>`);
+}
+
+// ---------- Нова версія адмінки ----------
+// Вкладка може бути відкрита днями. Коли на сервері з’явилась новіша версія, пропонуємо оновити сторінку.
+
+const LOADED_VERSION = new URL(import.meta.url).searchParams.get('v') || '';
+let versionChecked = Date.now();
+let versionNoticed = false;
+async function checkVersion() {
+  if (IS_DEMO || versionNoticed || !LOADED_VERSION || !state || Date.now() - versionChecked < 5 * 60_000) return;
+  versionChecked = Date.now();
+  try {
+    const session = await store.session();
+    if (!session.version || session.version === LOADED_VERSION) return;
+    versionNoticed = true;
+    toast('Адмінку оновлено: з’явились нові можливості. Оновіть сторінку, щоб їх побачити.', { action: 'Оновити сторінку', onAction: () => location.reload(), timeout: 24 * 60 * 60_000 });
+  } catch {
+    /* перевіримо наступного разу */
+  }
 }
 
 // ---------- Маршрути ----------
@@ -1281,7 +1677,9 @@ async function onRoute() {
     }
   }
   lastHash = location.hash;
+  checkVersion();
   current.list?.destroy?.();
+  current.dispose?.();
   current = { form: null, list: null };
   const path = decodeURIComponent(location.hash.replace(/^#/, '') || '/');
   refreshNav(path);
@@ -1320,6 +1718,9 @@ function bindGlobal() {
     if (event.target instanceof HTMLDialogElement && event.target.matches('[data-drawer-dialog]')) event.target.close();
   });
   window.addEventListener('hashchange', onRoute);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') checkVersion();
+  });
   window.addEventListener('beforeunload', (event) => {
     if (current.form?.isDirty()) event.preventDefault();
   });

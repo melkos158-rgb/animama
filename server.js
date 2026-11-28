@@ -10,6 +10,7 @@ import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { openStorage } from './storage.js';
+import { normalizeDesign } from './public/assets/js/theme.js';
 import { createCtx, renderPage, renderDocument, buildUrls, DEFAULT_LANG } from './public/assets/js/render.js';
 import { LANGS, CURRENCIES, pick, priceIn, formatMoney, setTextOverrides } from './public/assets/js/i18n.js';
 
@@ -289,8 +290,21 @@ function assistantConfig() {
     dailyLimit: Number(saved.dailyLimit) || 300,
     apiKey: process.env.AI_API_KEY || saved.apiKey || '',
     envKey: Boolean(process.env.AI_API_KEY),
+    imageModel: process.env.AI_IMAGE_MODEL || saved.imageModel || '',
+    imageQuality: ['low', 'medium', 'high'].includes(saved.imageQuality) ? saved.imageQuality : 'medium',
   };
 }
+
+/** Доступ до моделі зображень: окремий ключ зі змінних середовища або ключ консультанта, якщо сервіс OpenAI. */
+function imageConfig() {
+  const config = assistantConfig();
+  const ownKey = process.env.AI_IMAGE_API_KEY || '';
+  const apiKey = ownKey || (config.provider === 'openai' ? config.apiKey : '');
+  const baseUrl = String(process.env.AI_IMAGE_BASE_URL || (ownKey ? 'https://api.openai.com/v1' : config.baseUrl)).replace(/\/+$/, '');
+  // Якщо власник не вказав модель сам, беремо найновішу й маємо запасні на випадок, коли вона ще недоступна для ключа.
+  return { apiKey, baseUrl, models: config.imageModel ? [config.imageModel] : STUDIO_MODELS, quality: config.imageQuality };
+}
+const STUDIO_MODELS = ['gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst', 'gpt-image-2'];
 
 function assistantSystemPrompt(config, lang) {
   const db = state.db;
@@ -382,7 +396,7 @@ app.post('/api/assistant', json, async (req, res) => {
 
 app.get('/api/admin/session', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.json({ authenticated: isAdmin(req), mode: 'server' });
+  res.json({ authenticated: isAdmin(req), mode: 'server', version: VERSION });
 });
 
 app.post('/api/admin/login', json, (req, res) => {
@@ -406,7 +420,7 @@ function adminNotifyView() {
 
 function adminAssistantView() {
   const config = assistantConfig();
-  return { provider: config.provider, model: config.model, baseUrl: config.baseUrl, systemPrompt: config.systemPrompt, dailyLimit: config.dailyLimit, hasKey: Boolean(config.apiKey), envKey: config.envKey };
+  return { provider: config.provider, model: config.model, baseUrl: config.baseUrl, systemPrompt: config.systemPrompt, dailyLimit: config.dailyLimit, hasKey: Boolean(config.apiKey), envKey: config.envKey, imageModel: config.imageModel, imageModelDefault: STUDIO_MODELS[0], imageQuality: config.imageQuality, imageReady: Boolean(imageConfig().apiKey) };
 }
 
 app.get('/api/admin/state', requireAdmin, (req, res) => {
@@ -515,6 +529,165 @@ Rules: keep the meaning and tone, natural ${LANGUAGE_NAMES[to]} for a shop websi
   }
 });
 
+// ---------- Студійне фото ----------
+// Власник завантажує кілька знімків товару, модель зображень прибирає фон і ставить товар у студійну сцену.
+// Генерація триває до двох хвилин, тому запит лише запускає завдання, а адмінка питає про готовність.
+
+const STUDIO_BACKGROUNDS = {
+  catalog: 'a low round glossy white plinth in front of a seamless studio backdrop with a smooth vertical gradient from saturated royal blue at the top to pale icy blue at the bottom',
+  white: 'a seamless pure white studio background with a soft contact shadow under the product',
+  beige: 'a low round matte plinth in front of a seamless warm beige studio backdrop',
+  grey: 'a seamless light grey studio backdrop with a soft floor shadow',
+  dark: 'a low round dark plinth in front of a seamless deep navy studio backdrop with a subtle rim light',
+};
+
+function studioPrompt(background, count) {
+  let scene = STUDIO_BACKGROUNDS[background] || STUDIO_BACKGROUNDS.catalog;
+  if (background === 'site') {
+    const palette = normalizeDesign(state.db.settings?.design || {}).light;
+    scene = `a low round glossy white plinth in front of a seamless studio backdrop with a smooth vertical gradient in the brand colour ${palette.accent} at the top fading to the very light tone ${palette.tint} at the bottom`;
+  }
+  return [
+    `Create a professional e-commerce studio photo of the product shown in the input image${count > 1 ? 's' : ''}.`,
+    count > 1 ? 'Image 1 is the main reference for the product. The other images show the same product from other sides and its label up close; use them only to reproduce the product accurately.' : '',
+    'Change only the surroundings: replace the background and the surface the product stands on.',
+    'Keep the product itself exactly as photographed: the same packaging shape, proportions, materials, colours, cap, label layout, logo and every word, letter and number on the label. Preserve product geometry and label legibility exactly. Do not redesign, translate, rewrite, correct or invent any text. Do not add or remove any part of the packaging.',
+    'Remove hands, the table, room reflections and clutter.',
+    `Show the product once, standing upright in the centre on ${scene}. If image 1 shows a set of several items sold together, keep the whole set.`,
+    'Lighting: soft diffused studio light from the upper left, a gentle natural shadow, clean highlights, true colours.',
+    'Composition: square frame, straight-on view from slightly above eye level, the whole product visible with generous empty space on every side, sharp focus on the label.',
+    'Do not add text, watermarks, logos, props, people or additional products.',
+  ].filter(Boolean).join('\n');
+}
+
+function studioUsage() {
+  const day = new Date().toISOString().slice(0, 10);
+  const usage = state.private.studioUsage?.day === day ? state.private.studioUsage : { day, count: 0 };
+  state.private.studioUsage = usage;
+  return usage;
+}
+const studioLimit = () => Math.max(1, Number(process.env.STUDIO_DAILY_LIMIT) || 40);
+
+/** Пояснює відмову сервісу зображень так, щоб адмінка підказала, що робити далі. */
+function studioReason(status, error) {
+  const text = `${error?.code || ''} ${error?.type || ''} ${error?.message || ''}`.toLowerCase();
+  if (status === 401 || /invalid_api_key|incorrect api key/.test(text)) return 'key';
+  if (/verif/.test(text)) return 'verify';
+  if (/insufficient_quota|billing|current quota|credit balance/.test(text)) return 'balance';
+  if (/moderation|safety|content_policy|content policy/.test(text)) return 'blocked';
+  if (status === 404 || /model_not_found|does not exist|not have access to/.test(text)) return 'model';
+  if (status === 429) return 'busy';
+  if (status === 403) return 'access';
+  if (status >= 500) return 'upstream';
+  return 'unknown';
+}
+
+const STUDIO_OPTIONS = {
+  full: (quality) => ({ size: '1024x1024', quality, output_format: 'webp', output_compression: 90 }),
+  basic: () => ({ size: '1024x1024' }),
+  bare: () => ({}),
+};
+
+async function studioRequest(config, model, images, prompt, mode, asJson) {
+  const options = STUDIO_OPTIONS[mode](config.quality);
+  const headers = { authorization: `Bearer ${config.apiKey}` };
+  let body;
+  if (asJson) {
+    headers['content-type'] = 'application/json';
+    body = JSON.stringify({ model, prompt, images: images.map((item) => ({ image_url: `data:${item.type};base64,${item.buffer.toString('base64')}` })), ...options });
+  } else {
+    body = new FormData();
+    body.set('model', model);
+    body.set('prompt', prompt);
+    for (const [key, value] of Object.entries(options)) body.set(key, String(value));
+    const field = images.length > 1 ? 'image[]' : 'image';
+    images.forEach((item, index) => body.append(field, new Blob([item.buffer], { type: item.type }), `photo-${index + 1}.${item.ext}`));
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 240_000);
+  try {
+    const response = await fetch(`${config.baseUrl}/images/edits`, { method: 'POST', signal: controller.signal, headers, body });
+    const data = await response.json().catch(() => ({}));
+    return { status: response.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Пробує моделі по черзі. Повторює запит лише після відмови на перевірці параметрів, тобто коли фото ще не створювалось і гроші не списано. */
+async function studioGenerate(config, images, prompt) {
+  let last = { status: 0, data: {} };
+  for (const model of config.models) {
+    for (const [mode, asJson] of [['full', false], ['basic', false], ['full', true], ['bare', false]]) {
+      last = await studioRequest(config, model, images, prompt, mode, asJson);
+      const b64 = last.data?.data?.[0]?.b64_json;
+      if (last.status === 200 && b64) return { b64, model };
+      const paramProblem = [400, 415, 422].includes(last.status) && studioReason(last.status, last.data?.error) === 'unknown';
+      if (!paramProblem) break;
+    }
+    if (studioReason(last.status, last.data?.error) !== 'model') break;
+  }
+  const error = new Error(String(last.data?.error?.message || `HTTP ${last.status}`).slice(0, 300));
+  error.reason = last.status === 200 ? 'unknown' : studioReason(last.status, last.data?.error);
+  error.upstream = last.status;
+  throw error;
+}
+
+const studioJobs = new Map();
+setInterval(() => {
+  const old = Date.now() - 30 * 60_000;
+  for (const [id, job] of studioJobs) if (job.startedAt < old) studioJobs.delete(id);
+}, 5 * 60_000).unref();
+
+async function runStudioJob(job, config, images, background) {
+  try {
+    const { b64, model } = await studioGenerate(config, images, studioPrompt(background, images.length));
+    const buffer = Buffer.from(b64, 'base64');
+    const ext = ['webp', 'png', 'jpg'].find((type) => looksLikeMedia(buffer, type));
+    if (!ext || buffer.length > 20 * 1024 * 1024) throw Object.assign(new Error('unexpected image data'), { reason: 'unknown' });
+    const name = `${Date.now().toString(36)}-studio-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    await fsp.writeFile(path.join(UPLOAD_DIR, name), buffer);
+    studioUsage().count += 1;
+    storage.savePrivate(state.private).catch(() => {});
+    Object.assign(job, { status: 'done', url: `uploads/${name}`, model });
+  } catch (error) {
+    const reason = error.name === 'AbortError' ? 'timeout' : error.reason || 'network';
+    console.error('[luna] studio error:', reason, error.upstream || '', error.message);
+    Object.assign(job, { status: 'failed', reason, detail: String(error.message || '').slice(0, 300) });
+  }
+}
+
+app.post('/api/admin/studio', requireAdmin, bigJson, (req, res) => {
+  const config = imageConfig();
+  if (!config.apiKey) return res.status(503).json({ error: 'not_configured' });
+  const limit = studioLimit();
+  if (studioUsage().count >= limit) return res.status(429).json({ error: 'limit', limit });
+  if ([...studioJobs.values()].filter((job) => job.status === 'working').length >= 2) return res.status(429).json({ error: 'busy' });
+  if (!allow('studio', 30, 60 * 60_000)) return res.status(429).json({ error: 'hour_limit' });
+  const images = [];
+  for (const item of Array.isArray(req.body?.images) ? req.body.images.slice(0, 4) : []) {
+    const match = typeof item === 'string' && item.length < 9_000_000 ? /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(item) : null;
+    if (!match) continue;
+    const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+    const buffer = Buffer.from(match[2], 'base64');
+    if (looksLikeMedia(buffer, ext)) images.push({ buffer, ext, type: `image/${match[1]}` });
+  }
+  if (!images.length) return res.status(400).json({ error: 'no_images' });
+  const background = typeof req.body?.background === 'string' ? req.body.background : 'catalog';
+  const id = crypto.randomBytes(8).toString('hex');
+  const job = { status: 'working', startedAt: Date.now() };
+  studioJobs.set(id, job);
+  runStudioJob(job, config, images, background);
+  res.status(202).json({ id });
+});
+
+app.get('/api/admin/studio/:id', requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const job = studioJobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: 'not_found' });
+  res.json({ status: job.status, url: job.url || '', reason: job.reason || '', detail: job.detail || '', left: Math.max(0, studioLimit() - studioUsage().count) });
+});
+
 app.put('/api/admin/notify', requireAdmin, json, async (req, res) => {
   const body = req.body || {};
   const current = state.private.notify || {};
@@ -564,6 +737,8 @@ app.put('/api/admin/assistant', requireAdmin, json, async (req, res) => {
     systemPrompt: clip(body.systemPrompt, 6000),
     dailyLimit: Math.min(5000, Math.max(1, Number.parseInt(body.dailyLimit, 10) || 300)),
     apiKey: current.apiKey || '',
+    imageModel: typeof body.imageModel !== 'string' ? current.imageModel || '' : /^[\w.:-]{3,80}$/.test(body.imageModel.trim()) ? body.imageModel.trim() : body.imageModel.trim() ? current.imageModel || '' : '',
+    imageQuality: ['low', 'medium', 'high'].includes(body.imageQuality) ? body.imageQuality : current.imageQuality || 'medium',
   };
   if (typeof body.apiKey === 'string' && body.apiKey.trim()) next.apiKey = body.apiKey.trim().slice(0, 400);
   if (body.clearKey === true) next.apiKey = '';

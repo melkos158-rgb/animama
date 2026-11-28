@@ -26,7 +26,7 @@ async function api(path, { method = 'GET', body, raw, type } = {}) {
   return response.json();
 }
 
-function blobToDataUrl(blob) {
+export function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
@@ -71,6 +71,24 @@ const serverStore = {
   saveNotify: (config) => api('notify', { method: 'PUT', body: config }),
   detectChat: () => api('notify/detect', { method: 'POST' }),
   testNotify: () => api('notify/test', { method: 'POST' }),
+  /** Запускає студійне фото на сервері й чекає результату: генерація триває до двох хвилин. */
+  async studio(payload) {
+    const { id } = await api('studio', { method: 'POST', body: payload });
+    for (let attempt = 0; attempt < 150; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      let job = null;
+      try {
+        job = await api(`studio/${encodeURIComponent(id)}`);
+      } catch (error) {
+        if (error.status === 404) throw Object.assign(new Error('lost'), { reason: 'lost' });
+        if (error.status === 401) throw error;
+        continue; // мережа блимнула: питаємо ще раз
+      }
+      if (job.status === 'done') return job;
+      if (job.status === 'failed') throw Object.assign(new Error(job.detail || job.reason), { reason: job.reason || 'unknown', detail: job.detail });
+    }
+    throw Object.assign(new Error('timeout'), { reason: 'timeout' });
+  },
   updateOrder: (id, patch) => api(`orders/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
   deleteOrder: (id) => api(`orders/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   updateMessage: (id, patch) => api(`messages/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
@@ -135,6 +153,9 @@ const demoStore = {
   },
   async history() {
     return { items: [] };
+  },
+  async studio() {
+    throw Object.assign(new Error('demo'), { demo: true });
   },
   async updateOrder(id, patch) {
     const state = await loadDemoState();
@@ -511,6 +532,11 @@ export function mountForm(host, config) {
       row = [];
     };
     for (const field of fields) {
+      if (field.custom) {
+        flush();
+        html += `<div class="field" data-custom="${esc(field.custom)}"></div>`;
+        continue;
+      }
       if (!field.key) continue;
       if (field.type === 'list') {
         flush();
@@ -576,7 +602,23 @@ export function mountForm(host, config) {
         <button type="submit" class="btn btn--primary" data-submit><span>${esc(config.submitLabel || 'Зберегти зміни')}</span></button>
       </div>
     </form>`;
+    // Власні блоки форми (наприклад, «Студійне фото») малюють себе самі після кожного оновлення форми.
+    for (const field of config.fields) {
+      if (!field.custom) continue;
+      const slot = host.querySelector(`[data-custom="${CSS.escape(field.custom)}"]`);
+      if (slot) field.mount(slot, formApi);
+    }
   }
+
+  const formApi = {
+    draft: () => draft,
+    /** Змінює чернетку так, ніби значення ввели вручну, і перемальовує форму. */
+    update(change) {
+      change(draft);
+      markDirty();
+      render();
+    },
+  };
 
   function markDirty() {
     dirty = true;
@@ -650,6 +692,7 @@ export function mountForm(host, config) {
       if (message) errors.set(`${prefix}${field.key}`, message);
     });
     if (errors.size) {
+      if (lang !== 'uk') config.onLang?.('uk');
       lang = 'uk';
       render();
       const first = host.querySelector('.field.is-invalid [data-path]');
@@ -771,6 +814,7 @@ export function mountForm(host, config) {
       lang = target.dataset.lang;
       render();
       host.querySelector(`[data-lang="${lang}"]`)?.focus();
+      config.onLang?.(lang);
     } else if (target.hasAttribute('data-cancel')) {
       config.onCancel?.();
     } else if (target.hasAttribute('data-discard')) {

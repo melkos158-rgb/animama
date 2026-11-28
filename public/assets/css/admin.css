@@ -337,3 +337,72 @@ dialog::backdrop { background: var(--scrim); }
 @media (min-width: 768px) {
   .toasts { left: calc(var(--side-w) + var(--space-8)); }
 }
+
+/* Товар: форма ліворуч, праворуч перегляд картки й сторінки з незбережених змін */
+.page:has(.pedit) { max-width: 720px; }
+.pedit { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-6); }
+.pedit__side { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); order: -1; }
+.pedit__toggle { justify-self: start; }
+.pedit__panels { display: none; flex-wrap: wrap; align-items: flex-start; gap: var(--space-4); }
+.pedit__side.is-open .pedit__panels { display: flex; }
+.pv { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); min-width: 0; }
+.pv--card { flex: 0 0 auto; max-width: 100%; }
+.pv--page { flex: 1 1 260px; }
+.pv--page:has(.pv__frame--mobile) { max-width: 390px; }
+.pv__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: 56px; }
+.pv__title { color: var(--ink-2); font-size: var(--text-secondary); font-weight: 600; }
+.pv__frame { border: 1px solid var(--line); border-radius: var(--radius-m); background: var(--tint); overflow: hidden; }
+.pv__frame iframe { display: block; border: 0; transform-origin: 0 0; opacity: 0; }
+.pv__frame.is-ready iframe { opacity: 1; }
+.pv__frame--card { width: 300px; max-width: 100%; height: 320px; }
+.pv__frame--card iframe { width: 1280px; height: 100%; }
+.pv__frame--page { height: 520px; }
+.pv__frame--mobile { width: 390px; max-width: 100%; margin-inline: auto; }
+.pv__note { flex: 1 0 100%; color: var(--ink-2); font-size: var(--text-secondary); }
+@media (prefers-reduced-motion: no-preference) {
+  .pv__frame iframe { transition: opacity var(--motion-200) var(--ease-out); }
+}
+@media (min-width: 1280px) {
+  .page:has(.pedit) { max-width: none; }
+  /* Перегляду потрібно 706 px на два повні вікна, тож на вужчих екранах форма звужується до 440 px. */
+  .pedit { grid-template-columns: clamp(440px, 100% - 738px, 520px) minmax(0, 1fr); gap: var(--space-8); align-items: start; }
+  .pedit__side { order: 0; position: sticky; top: var(--space-6); max-height: calc(100dvh - var(--space-12)); overflow-y: auto; }
+  .pedit__toggle { display: none; }
+  .pedit__panels { display: flex; }
+  .pv__frame--page { height: min(760px, calc(100dvh - 200px)); min-height: 360px; }
+}
+
+/* У звуженій формі парні поля стають одне під одним */
+.pedit__form { container-type: inline-size; }
+@container (max-width: 440px) {
+  .pedit__form .field-row { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Студійне фото у формі товару */
+.studio { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-m); background: var(--bg); }
+.studio__head { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-3); align-items: start; }
+.studio__icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: var(--radius-s); background: var(--accent-soft); color: var(--accent); }
+.studio__title { font-size: 1rem; font-weight: 600; line-height: 1.3; }
+.studio__photos { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.studio__photo { position: relative; }
+.studio__photo img { width: 96px; height: 96px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--tint); object-fit: cover; }
+.studio__remove { position: absolute; top: 0; right: 0; align-items: flex-start; justify-content: flex-end; padding: 4px; }
+.studio__remove:hover { background: none; }
+.studio__remove svg { box-sizing: content-box; padding: 4px; border-radius: 50%; background: var(--surface); box-shadow: 0 0 0 1px var(--line-strong); }
+.studio__controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-3); }
+.studio__bg { flex: 1 1 200px; }
+.studio__work, .studio__result { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); align-items: center; }
+.studio__shot { width: 160px; max-width: 100%; aspect-ratio: 1; border: 1px solid var(--line); border-radius: var(--radius-m); background: var(--tint); object-fit: cover; }
+.studio__shot--wait { display: grid; place-items: center; color: var(--accent); }
+.studio__done { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+.studio__ok { display: flex; align-items: center; gap: var(--space-2); color: var(--ok); font-size: var(--text-secondary); font-weight: 600; }
+@keyframes studio-pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: no-preference) {
+  .studio__shot--wait svg { animation: studio-pulse 1500ms ease-in-out infinite; }
+}
+@container (min-width: 520px) {
+  .studio__work, .studio__result { grid-template-columns: 160px minmax(0, 1fr); }
+}
+
+/* Сповіщення не закривають кнопки «Скасувати» і «Зберегти зміни» внизу форми */
+body:has(.actionbar) .toasts { bottom: 88px; }
