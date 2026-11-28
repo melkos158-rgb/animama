@@ -2,7 +2,7 @@
 import { themeCss, themeFontFiles } from './theme.js';
 import { createCtx, renderPage, renderShell, renderCartView, renderOrderSuccess, renderSearchResults } from './render.js';
 import { MODE, BASE, loadPublicDb, submitOrder, submitMessage, askAssistant, demoActive } from './data.js';
-import { tr, pick, priceIn, formatMoney, CURRENCIES, CURRENCY_SIGNS } from './i18n.js';
+import { tr, pick, priceIn, formatMoney, CURRENCIES, CURRENCY_SIGNS, setTextOverrides } from './i18n.js';
 import { esc } from './util.js';
 import { icon } from './icons.js';
 
@@ -49,7 +49,7 @@ function currentRoute() {
   if (pageName === 'catalog') {
     return { name: 'catalog', query: { cat: params.get('cat') || '', q: params.get('q') || '', sort: params.get('sort') || '', page: params.get('page') || '' } };
   }
-  if (pageName === 'product' || pageName === 'article') {
+  if (pageName === 'product' || pageName === 'article' || pageName === 'custom') {
     return { name: pageName, slug: MODE === 'static' ? params.get('slug') || '' : lastSegment() };
   }
   return { name: pageName };
@@ -60,8 +60,18 @@ function makeCtx(route = currentRoute()) {
 }
 
 async function ensureDb() {
-  if (!db) db = await loadPublicDb();
+  if (!db) {
+    db = await loadPublicDb();
+    setTextOverrides(db.settings?.uiText);
+  }
   return db;
+}
+
+// Написи, змінені в адмінці, сервер кладе в сторінку: вони потрібні ще до завантаження даних.
+try {
+  setTextOverrides(JSON.parse(document.getElementById('luna-ui')?.textContent || '{}'));
+} catch {
+  /* лишаються стандартні написи */
 }
 
 // ---------- Сповіщення і підказки ----------
@@ -685,6 +695,18 @@ function bindEvents() {
     const form = event.target.closest?.('form');
     if (field && form && formKind(form)) validateField(form, field.dataset.field);
   });
+  // Галерея товару: мініатюра показує своє фото у великій рамці.
+  document.addEventListener('click', (event) => {
+    const thumb = event.target.closest?.('[data-gallery-thumb]');
+    if (!thumb) return;
+    const main = $('[data-gallery-main] img');
+    if (main) {
+      main.removeAttribute('srcset');
+      main.src = thumb.dataset.galleryThumb;
+    }
+    for (const other of $$('[data-gallery-thumb]')) other.setAttribute('aria-pressed', String(other === thumb));
+  });
+
   document.addEventListener('focusin', (event) => {
     if (keepErrorOnFocus) return;
     const field = event.target.closest?.('.field.is-invalid');

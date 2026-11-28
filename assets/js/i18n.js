@@ -51,6 +51,8 @@ const STRINGS = {
     'product.inCart': 'У кошику',
     'product.inStock': 'Є в наявності',
     'product.outOfStock': 'Немає в наявності',
+    'product.photos': 'Фото товару',
+    'product.photo': 'Фото {n}',
     'product.qty': 'Кількість',
     'product.qtyMinus': 'Зменшити кількість',
     'product.qtyPlus': 'Збільшити кількість',
@@ -212,6 +214,8 @@ const STRINGS = {
     'product.inCart': 'W koszyku',
     'product.inStock': 'Dostępny',
     'product.outOfStock': 'Niedostępny',
+    'product.photos': 'Zdjęcia produktu',
+    'product.photo': 'Zdjęcie {n}',
     'product.qty': 'Ilość',
     'product.qtyMinus': 'Zmniejsz ilość',
     'product.qtyPlus': 'Zwiększ ilość',
@@ -373,6 +377,8 @@ const STRINGS = {
     'product.inCart': 'In cart',
     'product.inStock': 'In stock',
     'product.outOfStock': 'Out of stock',
+    'product.photos': 'Product photos',
+    'product.photo': 'Photo {n}',
     'product.qty': 'Quantity',
     'product.qtyMinus': 'Decrease quantity',
     'product.qtyPlus': 'Increase quantity',
@@ -512,9 +518,24 @@ function pluralIndex(lang, n) {
 }
 
 /** Переклад фрази інтерфейсу. Для множини передайте { n }. */
+// Написи, які власник змінив в адмінці: { 'nav__catalog': { uk, pl, en } } (крапка в ключі записана як «__»).
+let overrides = {};
+export function setTextOverrides(value) {
+  overrides = value && typeof value === 'object' ? value : {};
+}
+
+/** Перелік написів, які можна змінити в адмінці: лише прості рядки, без форм множини. */
+export function editableTexts() {
+  return Object.keys(STRINGS.uk)
+    .filter((key) => typeof STRINGS.uk[key] === 'string')
+    .map((key) => ({ key, id: key.replace(/\./g, '__'), uk: STRINGS.uk[key], pl: STRINGS.pl[key] ?? '', en: STRINGS.en[key] ?? '' }));
+}
+
 export function tr(lang, key, vars = {}) {
   const table = STRINGS[lang] || STRINGS.uk;
   let value = table[key] ?? STRINGS.uk[key] ?? key;
+  const custom = overrides[key.replace(/\./g, '__')]?.[lang];
+  if (typeof custom === 'string' && custom.trim() && !Array.isArray(value)) value = custom;
   if (Array.isArray(value)) value = value[Math.min(pluralIndex(lang, vars.n), value.length - 1)];
   return String(value).replace(/\{(\w+)\}/g, (match, name) => (name in vars ? String(vars[name]) : match));
 }
