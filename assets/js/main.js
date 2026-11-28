@@ -823,7 +823,7 @@ function initDesignPreview() {
  * Перегляд товару з адмінки: чернетка з форми показується як картка в каталозі або як сторінка товару,
  * ще до збереження. Дані нікуди не записуються, натискання в перегляді вимкнені.
  */
-const preview = { data: null, loading: false, view: '', shellLang: lang, locked: false };
+const preview = { data: null, loading: false, view: '', shellLang: '', locked: false };
 
 /** Оновлює лише те, що змінилось: фото й відео не блимають, поки власник набирає текст. */
 function morph(from, to) {
@@ -881,7 +881,9 @@ function renderProductPreview({ product, view, lang: wanted }) {
     document.addEventListener('submit', (event) => event.preventDefault(), true);
     if (view === 'card') document.body.inert = true;
   }
-  const ctx = createCtx({ mode: MODE, base: BASE, lang: previewLang, db, currency, route: { name: 'product', slug: draft.slug } });
+  // Валюта як у відвідувача цієї мови за замовчуванням, а не та, яку власник колись вибрав собі на сайті.
+  const previewCurrency = db.settings?.currencyByLanguage?.[previewLang] || currency;
+  const ctx = createCtx({ mode: MODE, base: BASE, lang: previewLang, db, currency: previewCurrency, route: { name: 'product', slug: draft.slug } });
   if (view !== 'card' && preview.shellLang !== previewLang) {
     preview.shellLang = previewLang;
     for (const [name, markup] of Object.entries(renderShell(ctx))) {
