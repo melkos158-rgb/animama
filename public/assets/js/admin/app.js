@@ -522,7 +522,7 @@ function viewProductForm(id) {
             <div class="pv__frame pv__frame--card" data-pv-wrap="card"><iframe title="Картка товару в каталозі" data-pv-frame="card" tabindex="-1"></iframe></div>
           </section>
           <section class="pv pv--page" aria-labelledby="pv-page-title">
-            <div class="pv__head"><h2 class="pv__title" id="pv-page-title">Сторінка товару</h2><div class="langs" role="group" aria-label="Ширина перегляду"><button type="button" aria-pressed="true" data-pv-width="mobile">Телефон</button><button type="button" aria-pressed="false" data-pv-width="desktop">Комп’ютер</button></div></div>
+            <div class="pv__head"><h2 class="pv__title" id="pv-page-title">Сторінка товару</h2><div class="langs" role="group" aria-label="Ширина перегляду"><button type="button" aria-pressed="true" data-pv-width="mobile" aria-label="Показати як на телефоні" data-tip="Показати як на телефоні">${icon('smartphone', { size: 18 })}</button><button type="button" aria-pressed="false" data-pv-width="desktop" aria-label="Показати як на комп’ютері" data-tip="Показати як на комп’ютері">${icon('monitor', { size: 18 })}</button></div></div>
             <div class="pv__frame pv__frame--page pv__frame--mobile" data-pv-wrap="page"><iframe title="Сторінка товару на сайті" data-pv-frame="page" tabindex="-1"></iframe></div>
           </section>
           <p class="pv__note">Тут видно ще не збережені зміни. Відвідувачі побачать їх після «Зберегти зміни».</p>
