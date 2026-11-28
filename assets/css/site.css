@@ -547,6 +547,13 @@ dialog::backdrop { background: var(--scrim); }
 .toast a:hover, .toast button:hover { background: var(--tint); }
 @media (prefers-reduced-motion: no-preference) { .toast { animation: fade-up var(--motion-200) var(--ease-out); } }
 
+/* Перегляд товару в адмінці: без чату й оголошень, а для картки ще й без шапки та підвалу. */
+.is-preview .chat, .is-preview .demo-bar, .is-preview .announce, .is-preview .skip { display: none; }
+.is-preview-card [data-shell="header"], .is-preview-card [data-shell="footer"] { display: none; }
+.is-preview-card .page { min-height: 0; padding: 0; }
+.preview-card { width: 300px; padding: var(--space-3); }
+.preview-card .product-grid { grid-template-columns: minmax(0, 1fr); }
+
 /* Секції нижче екрана з'являються під час прокручування. Клас додає скрипт, тому без нього все видно одразу. */
 .reveal { opacity: 0; transform: translateY(16px); }
 .reveal.is-in { opacity: 1; transform: none; transition: opacity var(--motion-300) var(--ease-out), transform var(--motion-300) var(--ease-out); }
